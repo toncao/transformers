@@ -23,7 +23,7 @@ import sys
 import warnings
 from abc import abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial, wraps
@@ -189,6 +189,9 @@ class LoadStateDictConfig:
     weights_only: bool = True
     weight_mapping: list[WeightConverter | WeightRenaming] | None = None
     disable_mmap: bool | None = None
+    # Opt-in structural bindings consumed only by models that explicitly support
+    # externally stored tensors. Live provider objects are never serialized.
+    external_tensor_bindings: Mapping[str, Any] | None = None
 
     @property
     def is_quantized(self) -> bool:
@@ -4088,6 +4091,7 @@ class PreTrainedModel(
         use_kernels = kwargs.pop("use_kernels", False)
         kernel_config = kwargs.pop("kernel_config", None)
         key_mapping = kwargs.pop("key_mapping", None)
+        external_tensor_bindings = kwargs.pop("external_tensor_bindings", None)
 
         # Not used anymore -- remove them from the kwargs
         for name in ["mirror", "_fast_init", "low_cpu_mem_usage", "from_tf", "from_flax", "offload_state_dict"]:
@@ -4098,6 +4102,18 @@ class PreTrainedModel(
             dtype = dtype if dtype is not None else torch_dtype
         if dtype is None:
             dtype = "auto"
+
+        if external_tensor_bindings is not None:
+            if not isinstance(external_tensor_bindings, Mapping) or not external_tensor_bindings:
+                raise ValueError("`external_tensor_bindings` must be a non-empty dict")
+            if is_deepspeed_zero3_enabled():
+                raise ValueError("external tensor bindings do not support DeepSpeed ZeRO-3")
+            if state_dict is not None:
+                raise ValueError("external tensor bindings do not support an in-memory `state_dict`")
+            if pretrained_model_name_or_path is None or not os.path.isdir(pretrained_model_name_or_path):
+                raise ValueError("external tensor bindings require a local checkpoint directory")
+            if dtype not in (torch.bfloat16, "bfloat16"):
+                raise ValueError("external BF16 tensor bindings require explicit `dtype=torch.bfloat16`")
 
         if is_offline_mode() and not local_files_only:
             local_files_only = True
@@ -4191,6 +4207,9 @@ class PreTrainedModel(
             config = copy.deepcopy(config)
             model_kwargs = kwargs
             commit_hash = getattr(config, "_commit_hash", commit_hash)
+
+        if external_tensor_bindings is not None:
+            model_kwargs["external_tensor_bindings"] = external_tensor_bindings
 
         if distributed_config is not None:
             config.distributed_config = distributed_config
@@ -4309,9 +4328,18 @@ class PreTrainedModel(
             use_safetensors=use_safetensors,
             download_kwargs=download_kwargs,
             disable_mmap=disable_mmap,
+            external_tensor_bindings=external_tensor_bindings,
         )
-        loading_info, disk_offload_index = cls._load_pretrained_model(model, state_dict, checkpoint_files, load_config)
-        loading_info = cls._finalize_model_loading(model, load_config, loading_info)
+        try:
+            loading_info, disk_offload_index = cls._load_pretrained_model(
+                model, state_dict, checkpoint_files, load_config
+            )
+            loading_info = cls._finalize_model_loading(model, load_config, loading_info)
+        except Exception:
+            close_external = getattr(model, "close_external_tensor_bindings", None)
+            if close_external is not None:
+                close_external()
+            raise
         model.eval()  # Set model in evaluation mode to deactivate Dropout modules by default
         model.set_use_kernels(use_kernels, kernel_config)
 
@@ -4370,6 +4398,14 @@ class PreTrainedModel(
 
         # Model's definition arriving here is final (TP hooks added, quantized layers replaces)
         expected_keys = list(model.state_dict().keys()) if expected_keys is None else expected_keys
+        external_source_keys = set()
+        if load_config.external_tensor_bindings is not None:
+            prepare_external = getattr(model, "_prepare_external_tensor_loading", None)
+            if prepare_external is None:
+                raise ValueError(f"{model.__class__.__name__} does not support external tensor bindings")
+            external_source_keys = set(prepare_external(load_config, checkpoint_files))
+            if not external_source_keys:
+                raise ValueError("external tensor bindings did not declare any source checkpoint keys")
 
         if logger.level >= logging.WARNING:
             verify_tp_plan(expected_keys, getattr(model, "_tp_plan", None))
@@ -4423,8 +4459,18 @@ class PreTrainedModel(
                 merged_state_dict = state_dict
             elif checkpoint_files is not None and checkpoint_files[0].endswith(".safetensors") and state_dict is None:
                 merged_state_dict = {}
+                seen_external_source_keys = set()
+                weight_map = (load_config.sharded_metadata or {}).get("weight_map", {})
                 for file in checkpoint_files:
-                    if load_config.disable_mmap or _is_on_hf_mount(file):
+                    shard_name = os.path.basename(file)
+                    shard_keys = {key for key, shard in weight_map.items() if os.path.basename(shard) == shard_name}
+                    if shard_keys and shard_keys <= external_source_keys:
+                        seen_external_source_keys.update(shard_keys)
+                        continue
+                    contains_external = bool(external_source_keys) and (
+                        not weight_map or bool(shard_keys & external_source_keys)
+                    )
+                    if (load_config.disable_mmap or _is_on_hf_mount(file)) and not contains_external:
                         with open(file, "rb") as _fh:
                             merged_state_dict.update(_safe_load_bytes(_fh.read()))
                         continue
@@ -4432,10 +4478,11 @@ class PreTrainedModel(
                         (d.type if isinstance(d, torch.device) else d) == "mps"
                         for d in load_config.device_map.values()
                     )
-                    # Use pread on MPS (mmap incompatible) and Windows (mmap reserves
-                    # copy-on-write commit charge for the entire file, exhausting memory
-                    # for large multi-shard checkpoints).
-                    if is_mps:
+                    # External mixed shards use positional reads so the full table is
+                    # never mapped. Dedicated external shards are skipped above.
+                    if contains_external:
+                        backend, device = "pread", "cpu"
+                    elif is_mps:
                         backend, device = "pread", "mps"
                     elif sys.platform == "win32":
                         backend, device = "pread", "cpu"
@@ -4444,7 +4491,16 @@ class PreTrainedModel(
                     file_pointer = safe_open(file, framework="pt", device=device, backend=backend)
                     all_pointer.add(file_pointer)
                     for k in file_pointer.keys():
+                        if k in external_source_keys:
+                            seen_external_source_keys.add(k)
+                            continue
                         merged_state_dict[k] = file_pointer.get_slice(k)  # don't materialize yet
+                if seen_external_source_keys != external_source_keys:
+                    for file_pointer in all_pointer:
+                        file_pointer.__exit__(None, None, None)
+                    all_pointer.clear()
+                    missing = sorted(external_source_keys - seen_external_source_keys)
+                    raise ValueError(f"external tensor source keys are absent from the checkpoint: {missing}")
             # Checkpoints are .bin
             elif checkpoint_files is not None:
                 merged_state_dict = {}
@@ -4453,16 +4509,18 @@ class PreTrainedModel(
             else:
                 raise ValueError("Neither a state dict nor checkpoint files were found.")
 
-            loading_info, disk_offload_index = convert_and_load_state_dict_in_model(
-                model=model,
-                state_dict=merged_state_dict,
-                load_config=load_config,
-                disk_offload_index=disk_offload_index,
-            )
-
-            # finally close all opened file pointers
-            for k in all_pointer:
-                k.__exit__(None, None, None)
+            try:
+                loading_info, disk_offload_index = convert_and_load_state_dict_in_model(
+                    model=model,
+                    state_dict=merged_state_dict,
+                    load_config=load_config,
+                    disk_offload_index=disk_offload_index,
+                )
+                if external_source_keys:
+                    model._finalize_external_tensor_loading(loading_info)
+            finally:
+                for file_pointer in all_pointer:
+                    file_pointer.__exit__(None, None, None)
 
         return loading_info, disk_offload_index
 

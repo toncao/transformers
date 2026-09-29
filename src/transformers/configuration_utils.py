@@ -67,6 +67,7 @@ ALLOWED_ATTN_LAYER_TYPES = (
     "window_attention",  # non-overlapping windows usually in ViT
     "compressed_sparse_attention",  # CSA, used in deepseek_v4
     "heavily_compressed_attention",  # HCA, used in deepseek_v4
+    "deepseek_v41_compressed_attention",  # shared compressed KV + index selection, used in deepseek_v41
     "minimax_m3_sparse",  # lightning-index sparse attention, used in minimax_m3_vl
     "conv",
     "moe",  # for nemotron_h, which uses either attention, mamba or moe

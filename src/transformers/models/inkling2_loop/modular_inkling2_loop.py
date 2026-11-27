@@ -24,6 +24,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...integrations import use_kernelized_func
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
+from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
@@ -190,7 +191,7 @@ class Inkling2LoopMessageGate(nn.Module):
         return (1 - forget_gate) * hidden_states + message_gate * message
 
 
-class Inkling2LoopMessageAttentionResidual(Inkling2BlockAttentionResidual):
+class Inkling2LoopMessageAttentionResidual(GradientCheckpointingLayer, Inkling2BlockAttentionResidual):
     """Retrieves messages from the block states of the previous block using learned queries."""
 
     def __init__(self, config: Inkling2LoopTextConfig):

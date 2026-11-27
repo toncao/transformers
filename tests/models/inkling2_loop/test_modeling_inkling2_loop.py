@@ -118,7 +118,7 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         config._attn_implementation = "eager"
         model = Inkling2LoopTextModel(config).to(torch_device).train()
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
         block = torch.randn(1, 8, 2, config.hidden_size, device=torch_device, requires_grad=True)
         partial = torch.randn(1, 8, config.hidden_size, device=torch_device, requires_grad=True)
         saved = []
@@ -134,6 +134,7 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
         messages.sum().backward()
         self.assertIsNotNone(block.grad)
         self.assertIsNotNone(partial.grad)
+        self.assertIsNotNone(model.message_input.query.grad)
 
     @unittest.skip("Attentions are returned per layer visit: the loop layers run several times per forward")
     def test_attention_outputs(self):

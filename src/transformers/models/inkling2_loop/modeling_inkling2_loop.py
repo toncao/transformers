@@ -144,7 +144,9 @@ def eager_attention_forward(
     return attn_output, attn_weights
 
 
-class Inkling2LoopMessageAttentionResidual(nn.Module):
+class Inkling2LoopMessageAttentionResidual(
+    GradientCheckpointingLayer,
+):
     """Retrieves messages from the block states of the previous block using learned queries."""
 
     def __init__(self, config: Inkling2LoopTextConfig):

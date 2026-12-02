@@ -1894,7 +1894,7 @@ def convert_and_load_state_dict_in_model(
         for key, (_, _, fields, _) in hf_quantizer.compressor._staged_dense.items():
             excluded_payloads[key] = tuple(key + field.removeprefix("weight") for field in fields)
     excluded_payload_keys = {field for fields in excluded_payloads.values() for field in fields}
-    if disk_offload_index is not None:
+    if disk_offload_index is not None and (staged_payload_keys or excluded_payloads):
         # The Accelerate index was built with stock renaming, so a payload entry
         # may have been indexed under an unrelated model parameter's name.
         for target, entry in list(disk_offload_index.items()):

@@ -335,9 +335,9 @@ def test_dequantize_uses_per_module_mixed_bit_schemes(tmp_path):
         expected[owner] = codec.decompress(payload, scheme)["weight"]
         state.update({f"{owner}.{key}": value for key, value in payload.items()})
     save_file(state, tmp_path / "model.safetensors", metadata={"format": "pt"})
-    ModelCompressor(QuantizationConfig(config_groups=groups, format=fmt, quantization_status="compressed")).update_config(
-        tmp_path
-    )
+    ModelCompressor(
+        QuantizationConfig(config_groups=groups, format=fmt, quantization_status="compressed")
+    ).update_config(tmp_path)
     loaded = AutoModelForCausalLM.from_pretrained(
         tmp_path, dtype=torch.bfloat16, quantization_config=CompressedTensorsConfig(dequantize=True)
     )

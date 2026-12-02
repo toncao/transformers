@@ -58,27 +58,38 @@ def test_dequantize_preserves_nontrivial_group_map(packed_source):
     assert torch.equal(loaded.get_submodule(OWNER).weight, expected)
 
 
-def test_staged_ignore_loads_native_bf16(packed_source):
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+)
+def test_staged_ignore_loads_native_bf16(packed_source, device):
     source, expected = packed_source
     loaded = AutoModelForCausalLM.from_pretrained(
         source,
         dtype=torch.bfloat16,
+        device_map=device,
         quantization_config=CompressedTensorsConfig(source_mode="staged", staged_ignore=[OWNER]),
     )
     assert loaded._ct_source_quantized == {f"{OWNER}.weight"}
     owner = loaded.get_submodule(OWNER)
-    assert torch.equal(owner.weight, expected)
+    assert owner.weight.device == torch.device(device)
+    assert torch.equal(owner.weight.cpu(), expected)
     assert set(dict(owner.named_parameters(recurse=False))) == {"weight"}
     assert not hasattr(owner, "quantization_scheme")
 
 
-def test_staged_rejects_fp_scale_payload(tmp_path):
-    from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+def test_staged_rejects_fp_scale_payload(packed_source):
+    from safetensors.torch import load_file
 
-    save_file({"model.layers.0.weight_scale_inv": torch.ones(1)}, tmp_path / "model.safetensors")
-    quantizer = CompressedTensorsHfQuantizer(CompressedTensorsConfig(source_mode="staged"))
+    source, _ = packed_source
+    checkpoint = source / "model.safetensors"
+    state = load_file(checkpoint)
+    state[f"{OWNER}.weight_scale_inv"] = torch.ones(1)
+    save_file(state, checkpoint, metadata={"format": "pt"})
     with pytest.raises(ValueError, match="weight_scale_inv"):
-        quantizer._validate_staged_checkpoint([str(tmp_path / "model.safetensors")])
+        AutoModelForCausalLM.from_pretrained(
+            source, quantization_config=CompressedTensorsConfig(source_mode="staged")
+        )
 
 
 def test_staged_rejects_sparsity_config():

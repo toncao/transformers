@@ -1135,6 +1135,9 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         run_compressed: bool | None = None,
         dequantize: bool = False,
         use_optimized_inference: bool = False,
+        source_mode: str | None = None,
+        staged_targets: list[str] | None = None,
+        staged_ignore: list[str] | None = None,
         **kwargs,
     ):
         if is_compressed_tensors_available():
@@ -1154,6 +1157,10 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             dequantize = dequantize or not run_compressed
         self.dequantize = dequantize
         self.use_optimized_inference = use_optimized_inference
+        self.source_mode = source_mode
+        self.staged_targets = staged_targets
+        self.staged_ignore = staged_ignore
+        self.sparsity_config = kwargs.get("sparsity_config")
 
         # parse from dict to load nested QuantizationScheme objects
         if config_groups or kv_cache_scheme:
@@ -1173,6 +1180,10 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         self.quant_method = QuantizationMethod.COMPRESSED_TENSORS
 
     def post_init(self):
+        if self.source_mode == "staged":
+            if self.dequantize:
+                raise ValueError("Staged compressed-tensors sources require dequantize=False")
+            self.use_optimized_inference = False
         if self.use_optimized_inference:
             # Whether the optimized path is reachable at all is decided here; whether the hardware
             # can run its kernels is left to `HfQuantizer.validate_environment`.
@@ -1251,7 +1262,13 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         return serializable_config_dict
 
     def get_loading_attributes(self):
-        return {"dequantize": self.dequantize, "use_optimized_inference": self.use_optimized_inference}
+        return {
+            "dequantize": self.dequantize,
+            "use_optimized_inference": self.use_optimized_inference,
+            "source_mode": self.source_mode,
+            "staged_targets": self.staged_targets,
+            "staged_ignore": self.staged_ignore,
+        }
 
     @property
     def has_fp8_modules(self):

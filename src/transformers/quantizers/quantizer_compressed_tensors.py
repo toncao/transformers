@@ -64,12 +64,40 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
         self.compressor = ModelCompressor.from_compression_config(quantization_config)
 
+    def _validate_staged_checkpoint(self, checkpoint_files):
+        from safetensors import safe_open
+
+        for filename in checkpoint_files or ():
+            if filename.endswith(".safetensors"):
+                with safe_open(filename, framework="pt", device="cpu") as checkpoint:
+                    for key in checkpoint.keys():
+                        if key.endswith("weight_scale_inv"):
+                            raise ValueError(f"Staged loading rejects FP payload {key}")
+
     def validate_environment(self, *args, **kwargs):
         if not is_compressed_tensors_available():
             raise ImportError(
                 "Using `compressed_tensors` quantized models requires compressed-tensors>=0.15.0: "
                 "`pip install compressed-tensors>=0.15.0`"
             )
+
+        if self.quantization_config.source_mode == "staged":
+            self.compressor.validate_staged_config()
+            from compressed_tensors.offload.load import _ct_offloaded_load
+
+            device_map = kwargs.get("device_map")
+            if not _ct_offloaded_load.get() and (
+                isinstance(device_map, str)
+                or isinstance(device_map, dict)
+                and (len(set(device_map.values())) > 1 or "disk" in device_map.values())
+            ):
+                raise NotImplementedError(
+                    'Staged Accelerate dispatch requires CT load_offloaded_model and device_map="auto_offload"'
+                )
+            if self.quantization_config.sparsity_config:
+                raise ValueError("Staged loading rejects sparsity_config")
+            self.use_fp8_kernel = False
+            return
 
         # `use_optimized_inference` has been resolved against the checkpoint by
         # `CompressedTensorsConfig.post_init`; what is left to check is whether the hardware can run
@@ -89,6 +117,14 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             self.use_fp8_kernel = False
 
     def _process_model_before_weight_loading(self, model, **kwargs):
+        if self.quantization_config.source_mode == "staged":
+            self._validate_staged_checkpoint(kwargs.get("checkpoint_files"))
+            self.compressor._staged_targets = self.quantization_config.staged_targets
+            self.compressor._staged_ignore = self.quantization_config.staged_ignore
+            self.compressor.prepare_compressed_load(model, staged=True)
+            model._ct_staged_payload_keys = frozenset(self.compressor._staged_payload_keys)
+            return
+
         if self.quantization_config.dequantize:
             # The model stays dense: the `dequantize` load operation runs on every checkpoint weight
             return

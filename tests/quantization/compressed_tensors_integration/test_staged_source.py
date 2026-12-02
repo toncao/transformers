@@ -115,15 +115,17 @@ def test_staged_rejects_stock_accelerate_auto(packed_source):
 
 @pytest.mark.requires_lease
 def test_staged_payload_and_leased_forward(packed_source):
+    from compressed_tensors.offload import load_offloaded_model
     from compressed_tensors.offload.source import lease
     from safetensors.torch import load_file
 
     source, expected = packed_source
-    loaded = AutoModelForCausalLM.from_pretrained(
-        source,
-        dtype=torch.bfloat16,
-        quantization_config=CompressedTensorsConfig(source_mode="staged"),
-    )
+    with load_offloaded_model():
+        loaded = AutoModelForCausalLM.from_pretrained(
+            source,
+            dtype=torch.bfloat16,
+            quantization_config=CompressedTensorsConfig(source_mode="staged"),
+        )
     owner = loaded.get_submodule(OWNER)
     desc = owner._ct_source["weight"]
     serialized = load_file(source / "model.safetensors")
@@ -289,12 +291,14 @@ def test_excluded_tie_restores_parameter_identity(tied_source):
 @pytest.mark.requires_lease
 @pytest.mark.requires_codecs
 def test_staged_tie_uses_one_payload_and_overlay(tied_source):
+    from compressed_tensors.offload import load_offloaded_model
     from compressed_tensors.offload.source import lease
 
     source, expected = tied_source
-    model = TiedProjectionLlama.from_pretrained(
-        source, dtype=torch.bfloat16, quantization_config=CompressedTensorsConfig(source_mode="staged")
-    )
+    with load_offloaded_model(TiedProjectionLlama):
+        model = TiedProjectionLlama.from_pretrained(
+            source, dtype=torch.bfloat16, quantization_config=CompressedTensorsConfig(source_mode="staged")
+        )
     canonical, secondary = (model.get_submodule(path) for path in (OWNER, TIED_OWNER))
     assert canonical._ct_source_aliases["weight"] is secondary._ct_source_aliases["weight"]
     assert set(dict(canonical.named_parameters())) == set(canonical._ct_source["weight"].payload_keys)

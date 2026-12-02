@@ -1882,17 +1882,38 @@ def convert_and_load_state_dict_in_model(
 
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
+    staged_payload_keys = getattr(model, "_ct_staged_payload_keys", ())
+    excluded_payloads = {}
+    if staged_payload_keys:
+        for key, (_, _, fields, _) in hf_quantizer.compressor._staged_dense.items():
+            excluded_payloads[key] = tuple(key + field.removeprefix("weight") for field in fields)
+    excluded_payload_keys = {field for fields in excluded_payloads.values() for field in fields}
+    if disk_offload_index is not None:
+        for key in set(staged_payload_keys).union(excluded_payloads):
+            disk_offload_index.pop(key, None)
+    for key, fields in excluded_payloads.items():
+        mapping = WeightRenaming(key, key)
+        for field in fields:
+            mapping.add_tensor(key, field, field, spawn_materialize(None, state_dict[field], "cpu"))
+        param_name_to_load[key] = mapping
+
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
+        if original_key in excluded_payload_keys:
+            continue
         # 1. Rename the key according to all renaming and weight conversion patterns.
-        renamed_key, source_pattern = rename_source_key(
-            original_key, renamings, converters, base_model_prefix, meta_model_state_dict
-        )
-        if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
-            # Key should probably not have been renamed but we might need the `prefix` to be added.
+        staged_payload = original_key in staged_payload_keys
+        if staged_payload:
+            renamed_key, source_pattern = original_key, None
+        else:
             renamed_key, source_pattern = rename_source_key(
-                original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
+                original_key, renamings, converters, base_model_prefix, meta_model_state_dict
             )
+            if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
+                # Key should probably not have been renamed but we might need the `prefix` to be added.
+                renamed_key, source_pattern = rename_source_key(
+                    original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
+                )
 
         # 2. finally, collect the tensor into the proper converter
         if renamed_key in meta_model_state_dict:
@@ -1926,6 +1947,8 @@ def convert_and_load_state_dict_in_model(
                 _dtype = empty_param.dtype
             if hf_quantizer and hf_quantizer.pre_quantized:
                 _dtype = hf_quantizer.get_new_dtype(mapping, tensor, _dtype)
+            if staged_payload:
+                _dtype = None
 
             # A converter collects its checkpoint tensors into lists (e.g. one tensor per expert); the position in
             # the list lets the sharding op tell which slice of the param each one is
@@ -1972,13 +1995,22 @@ def convert_and_load_state_dict_in_model(
     try:
         for first_param_name, mapping in tqdm(param_name_to_load.items(), desc="Loading weights"):
             try:
-                realized_value = mapping.convert(
-                    first_param_name,
-                    model=model,
-                    config=model.config,
-                    hf_quantizer=hf_quantizer,
-                    loading_info=loading_info,
-                )
+                if first_param_name in excluded_payloads:
+                    tensors = mapping.materialize_tensors()
+                    realized_value = {
+                        first_param_name: hf_quantizer.compressor.decode_excluded_staged_weight(
+                            first_param_name, [tensors[field][0] for field in excluded_payloads[first_param_name]]
+                        )
+                    }
+                    del tensors
+                else:
+                    realized_value = mapping.convert(
+                        first_param_name,
+                        model=model,
+                        config=model.config,
+                        hf_quantizer=hf_quantizer,
+                        loading_info=loading_info,
+                    )
                 for target_name, param in realized_value.items():
                     param = param[0] if isinstance(param, list) else param
                     param_device = get_device(device_map, target_name)

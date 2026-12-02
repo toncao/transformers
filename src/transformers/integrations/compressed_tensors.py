@@ -102,6 +102,10 @@ class CompressedTensorsDequantize(ConversionOps):
                 state_dict = compressor.decompress(state_dict, scheme)
             return {full_layer_name: state_dict["weight"].to(dtype)}
 
+        # Model converters keep qualified names for native weights without CT companions.
+        if all(key.endswith(".weight") for key in input_dict):
+            return input_dict
+
         quantization_scheme = self.scheme or get_experts_scheme(ct_quantization_config)
 
         weights_args = quantization_scheme.weights

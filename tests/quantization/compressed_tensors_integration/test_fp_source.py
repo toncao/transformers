@@ -10,6 +10,7 @@ from compressed_tensors.quantization import QuantizationArgs, QuantizationConfig
 from safetensors.torch import save_file
 
 from transformers import CompressedTensorsConfig, Qwen3MoeConfig, Qwen3MoeForCausalLM
+from transformers.core_model_loading import Inkling2UnpadVocab
 from transformers.integrations.compressed_tensors import CompressedTensorsDequantize
 from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
 
@@ -168,3 +169,22 @@ def test_convert_per_expert_asymmetric_int4():
     input_dict = {f"experts.*.gate_proj.{key}": value for key, value in fields.items()}
     output = CompressedTensorsDequantize(quantizer, scheme).convert(input_dict, [], [], BANK, model=model)
     assert torch.equal(output["experts.*.gate_proj.weight_packed"], expected)
+
+
+def test_convert_native_head_with_packed_expert_config():
+    scheme = QuantizationScheme(
+        targets=[f"{OWNER}.{BANK}"],
+        weights=QuantizationArgs(num_bits=4, type="float", strategy="group", group_size=16),
+        format="nvfp4-pack-quantized",
+    )
+    config = CompressedTensorsConfig(config_groups={"source": scheme}, format=scheme.format, dequantize=True)
+    quantizer = CompressedTensorsHfQuantizer(config)
+    model = torch.nn.Module()
+    model.lm_head = torch.nn.Linear(4, 3, bias=False, dtype=torch.bfloat16)
+    model_config = Qwen3MoeConfig(vocab_size=5)
+    model_config.unpadded_vocab_size = 3
+    weight = torch.arange(20, dtype=torch.bfloat16).reshape(5, 4)
+    key = "lm_head.weight"
+    converted = CompressedTensorsDequantize(quantizer).convert({key: [weight]}, [], [key], key, model=model)
+    output = Inkling2UnpadVocab().convert(converted, [], [key], config=model_config, model=model, full_layer_name=key)
+    assert torch.equal(output[key], weight[:3])

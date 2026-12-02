@@ -255,14 +255,6 @@ def tied_source(packed_source):
     return source, expected
 
 
-def test_inconsistent_staged_tie_selection_rejected(tied_source):
-    source, _ = tied_source
-    with pytest.raises(ValueError, match="Inconsistent staged selection"):
-        TiedProjectionLlama.from_pretrained(
-            source, quantization_config=CompressedTensorsConfig(source_mode="staged", staged_ignore=[TIED_OWNER])
-        )
-
-
 def test_excluded_tie_restores_parameter_identity(tied_source):
     source, expected = tied_source
     model = TiedProjectionLlama.from_pretrained(

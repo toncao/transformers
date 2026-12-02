@@ -1117,6 +1117,10 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             back to the model dtype (e.g. BF16) at load time, which is what fine-tuning or saving the model in its
             original dtype needs. When `False`, the weights are left in their compressed form and
             compressed-tensors decompresses them on the first forward pass.
+        source_mode (`str`, *optional*): Set to `"staged"` to retain serialized INT payloads for CT leases.
+        staged_targets (`list[str]`, *optional*): CT targets to keep staged. Defaults to all source-quantized leaves.
+        staged_ignore (`list[str]`, *optional*): CT targets to exclude from staging. Excluded INT leaves are
+            decoded to BF16 at load time.
         use_optimized_inference (`bool`, *optional*, defaults to `False`): when `True`, the layers whose scheme we
             have kernels for keep their quantized weights and run through those kernels (currently W8A8 FP8, on
             CUDA SM89+, XPU, or MPS with torch >= 2.15). Inference only, and opt-in: without it the model goes

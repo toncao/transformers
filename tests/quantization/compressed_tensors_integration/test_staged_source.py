@@ -39,6 +39,17 @@ def packed_source(tmp_path):
     return tmp_path, expected
 
 
+def test_nonstaged_load_without_quantization_groups(tmp_path):
+    config = LlamaConfig(hidden_size=32, intermediate_size=64, num_attention_heads=4, num_hidden_layers=1)
+    model = LlamaForCausalLM(config).to(torch.bfloat16)
+    model.save_pretrained(tmp_path)
+    config.quantization_config = {"quant_method": "compressed-tensors"}
+    config.save_pretrained(tmp_path)
+
+    loaded = AutoModelForCausalLM.from_pretrained(tmp_path, dtype=torch.bfloat16)
+    assert torch.equal(loaded.get_submodule(OWNER).weight, model.get_submodule(OWNER).weight)
+
+
 def test_dequantize_preserves_nontrivial_group_map(packed_source):
     source, expected = packed_source
     loaded = AutoModelForCausalLM.from_pretrained(
@@ -92,6 +103,27 @@ def test_staged_payload_and_leased_forward(packed_source):
     with lease([owner]):
         assert torch.equal(owner.weight, expected)
         assert torch.equal(owner(x), torch.nn.functional.linear(x, expected))
+
+
+def test_staged_ct_wrapper_rejects_device_cache(packed_source, monkeypatch):
+    from compressed_tensors.compressors.model_compressors import model_compressor
+    from compressed_tensors.offload import load_offloaded_model
+    from compressed_tensors.offload.cache import DeviceCache, OffloadCache
+
+    def attach(owner, desc):
+        vars(owner).setdefault("_ct_source", {})[desc.name] = desc
+
+    monkeypatch.setattr(model_compressor, "attach_descriptor", attach)
+    # Exercise the real Accelerate-to-CT conversion without using a GPU.
+    monkeypatch.setattr(OffloadCache, "cls_from_device", staticmethod(lambda device: DeviceCache))
+    source, _ = packed_source
+    with (
+        load_offloaded_model(),
+        pytest.raises(NotImplementedError, match="Unsupported staged offload tier: DeviceCache"),
+    ):
+        AutoModelForCausalLM.from_pretrained(
+            source, device_map="cpu", quantization_config=CompressedTensorsConfig(source_mode="staged")
+        )
 
 
 def test_staged_exclusion_placed_on_ct_disk(packed_source, tmp_path):
@@ -201,7 +233,7 @@ def tied_source(packed_source):
     return source, expected
 
 
-def test_partial_staged_tie_rejected(tied_source):
+def test_inconsistent_staged_tie_selection_rejected(tied_source):
     source, _ = tied_source
     with pytest.raises(ValueError, match="Inconsistent staged selection"):
         TiedProjectionLlama.from_pretrained(

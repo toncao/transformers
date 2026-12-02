@@ -128,6 +128,10 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         if self.quantization_config.dequantize:
             # The model stays dense: the `dequantize` load operation runs on every checkpoint weight
             return
+        if not self.use_fp8_kernel:
+            self.compressor.prepare_compressed_load(model, staged=False)
+            return
+
         from compressed_tensors.quantization import apply_quantization_config
 
         ct_config = deepcopy(self.compressor.quantization_config)
@@ -148,7 +152,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 modules_to_not_convert=self.modules_to_not_convert,
             )
 
-        apply_quantization_config(model, ct_config, run_compressed=False)
+        apply_quantization_config(model, ct_config, initialize_compressed_layout=True)
         # Packed formats (e.g. int4 `weight_packed`) need the compressed module layout to
         # receive the checkpoint tensors.
         if self.quantization_config.is_quantization_compressed:

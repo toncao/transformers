@@ -300,8 +300,8 @@ def test_dequantize_uses_per_module_mixed_bit_schemes(tmp_path):
     fmt = "pack-quantized"
     codec = BaseCompressor.get_value_from_registry(fmt)
     groups, expected = {}, {}
-    for owner, bits, size in [(OWNER, 6, 128), (OWNER.replace("q_proj", "k_proj"), 4, 32)]:
-        target = owner if bits == 6 else "re:^" + owner.replace(".", r"\.") + "$"
+    for owner, bits, size in [(OWNER, 8, 128), (OWNER.replace("q_proj", "k_proj"), 4, 32)]:
+        target = owner if bits == 8 else "re:^" + owner.replace(".", r"\.") + "$"
         scheme = QuantizationScheme(
             targets=[target], weights=QuantizationArgs(num_bits=bits, strategy="group", group_size=size), format=fmt
         )

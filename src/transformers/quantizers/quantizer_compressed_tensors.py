@@ -114,7 +114,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         staged = self.quantization_config.source_mode == "staged"
         config = self.compressor.quantization_config
         has_fp = config is not None and any(
-            group.weights is not None and group.weights.type == "float" for group in config.config_groups.values()
+            group.weights is not None and group.weights.type == "float" and (group.format or config.format) != "dense"
+            for group in config.config_groups.values()
         )
         if staged or has_fp:
             fields = {}

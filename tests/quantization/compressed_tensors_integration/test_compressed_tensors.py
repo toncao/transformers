@@ -245,8 +245,8 @@ class CompressedTensorsTest(unittest.TestCase):
 
     def test_use_optimized_inference_is_opt_in(self):
         """Without `use_optimized_inference=True`, an FP8 checkpoint takes the regular compressed-tensors
-        route: no kernels, and with `dequantize=False` the weights are left compressed until the
-        first forward pass decompresses them."""
+        route: no kernels, and with `dequantize=False` each forward decodes weights transiently.
+        """
         from transformers.integrations.compressed_tensors import CompressedTensorsFP8Linear
 
         model = AutoModelForCausalLM.from_pretrained(self.tinyllama_fp8, device_map=torch_device)
@@ -259,9 +259,15 @@ class CompressedTensorsTest(unittest.TestCase):
         inputs = tokenizer(self.prompt, return_tensors="pt").to(model.device)
         with torch.no_grad():
             outputs = model(**inputs, labels=inputs["input_ids"])
-        # compressed-tensors decompressed the model on that first forward pass
-        self.assertEqual(module.weight.dtype, model.dtype)
+        self.assertEqual(module.weight.dtype, torch.float8_e4m3fn)
         self.assertLessEqual(torch.exp(outputs.loss), 20.0)
+        eager = AutoModelForCausalLM.from_pretrained(
+            self.tinyllama_fp8,
+            device_map=torch_device,
+            quantization_config=CompressedTensorsConfig(dequantize=True),
+        )
+        with torch.no_grad():
+            self.assertTrue(torch.equal(outputs.logits, eager(**inputs).logits))
 
     def test_non_fp8_model_unaffected(self):
         """Verify non-FP8 models (e.g. INT8) do not use the FP8 kernel path."""

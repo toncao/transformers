@@ -166,8 +166,7 @@ class CompressedTensorsDequantize(ConversionOps):
                 fields = {"weight_packed": quant, "weight_scale": scale}
                 if weights_args.type == "float":
                     if globals_ is not None:
-                        global_scale = globals_[i : i + 1] if isinstance(globals_, torch.Tensor) else globals_[i]
-                        fields["weight_global_scale"] = global_scale.reshape(1)
+                        fields["weight_global_scale"] = globals_[i].reshape(1)
                 else:
                     stored_shape = None if shapes is None else shapes[i]
                     fields["weight_shape"] = (

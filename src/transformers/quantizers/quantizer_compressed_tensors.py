@@ -157,28 +157,32 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 self.compressor.prepare_compressed_load(model, staged=False)
             finally:
                 self.compressor.quantization_config = config
-            return
 
-        from compressed_tensors.quantization import apply_quantization_config
+        else:
+            from compressed_tensors.quantization import apply_quantization_config
 
-        ct_config = deepcopy(self.compressor.quantization_config)
-        from ..integrations.compressed_tensors import replace_with_compressed_tensors_fp8_linear
+            ct_config = deepcopy(self.compressor.quantization_config)
+            from ..integrations.compressed_tensors import replace_with_compressed_tensors_fp8_linear
 
-        # Quantization may only target a subset of the layers: each config group scopes
-        # its scheme with `targets` (class names or `re:` regexes) minus `ignore`.
-        fp8_groups = {name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)}
-        ct_config.config_groups = {
-            name: group for name, group in ct_config.config_groups.items() if name not in fp8_groups
-        }
-        self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
-        replace_with_compressed_tensors_fp8_linear(
-            model,
-            targets=[target for group in fp8_groups.values() for target in group.targets],
-            ignore=ct_config.ignore,
-            modules_to_not_convert=self.modules_to_not_convert,
-        )
+            # Quantization may only target a subset of the layers: each config group scopes
+            # its scheme with `targets` (class names or `re:` regexes) minus `ignore`.
+            fp8_groups = {name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)}
+            ct_config.config_groups = {
+                name: group for name, group in ct_config.config_groups.items() if name not in fp8_groups
+            }
+            self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
+            replace_with_compressed_tensors_fp8_linear(
+                model,
+                targets=[target for group in fp8_groups.values() for target in group.targets],
+                ignore=ct_config.ignore,
+                modules_to_not_convert=self.modules_to_not_convert,
+            )
 
-        apply_quantization_config(model, ct_config, initialize_compressed_layout=True)
+            apply_quantization_config(model, ct_config, initialize_compressed_layout=True)
+            # Packed tensors need the compressed module layout before checkpoint load.
+            if self.quantization_config.is_quantization_compressed:
+                self.compressor.compress_model(model=model)
+
         if (
             not self.quantization_config.is_quantization_compressed
             and self.compressor.transform_config is not None
@@ -192,10 +196,6 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 if isinstance(module, TransformBase):
                     for parameter, source in getattr(module, "_tied_weights_keys", {}).items():
                         model.all_tied_weights_keys[f"{path}.{parameter}"] = source
-        # Packed formats (e.g. int4 `weight_packed`) need the compressed module layout to
-        # receive the checkpoint tensors.
-        if self.quantization_config.is_quantization_compressed:
-            self.compressor.compress_model(model=model)
 
     @property
     def is_trainable(self):

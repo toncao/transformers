@@ -87,9 +87,7 @@ def test_staged_rejects_fp_scale_payload(packed_source):
     state[f"{OWNER}.weight_scale_inv"] = torch.ones(1)
     save_file(state, checkpoint, metadata={"format": "pt"})
     with pytest.raises(ValueError, match="weight_scale_inv"):
-        AutoModelForCausalLM.from_pretrained(
-            source, quantization_config=CompressedTensorsConfig(source_mode="staged")
-        )
+        AutoModelForCausalLM.from_pretrained(source, quantization_config=CompressedTensorsConfig(source_mode="staged"))
 
 
 def test_staged_rejects_sparsity_config():

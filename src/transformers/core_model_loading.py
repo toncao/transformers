@@ -1886,13 +1886,15 @@ def convert_and_load_state_dict_in_model(
     excluded_payloads = {}
     payload_aliases = {}
     payload_sources = {}
-    if staged_payload_keys:
+    if hasattr(model, "_ct_staged_payload_keys"):
         payload_aliases = hf_quantizer.compressor._staged_payload_aliases
         for alias, canonical in payload_aliases.items():
             if canonical not in state_dict and alias in state_dict:
                 payload_sources.setdefault(canonical, alias)
+        fp_dense_payloads = getattr(hf_quantizer.compressor, "_fp_dense_payload_keys", {})
         for key, (_, _, fields, _) in hf_quantizer.compressor._staged_dense.items():
             excluded_payloads[key] = tuple(key + field.removeprefix("weight") for field in fields)
+        excluded_payloads.update(fp_dense_payloads)
     excluded_payload_keys = {field for fields in excluded_payloads.values() for field in fields}
     if disk_offload_index is not None and (staged_payload_keys or excluded_payloads):
         # The Accelerate index was built with stock renaming, so a payload entry
@@ -2065,6 +2067,14 @@ def convert_and_load_state_dict_in_model(
         if thread_pool is not None:
             # `cancel_futures=True` in case the program was interrupted, to avoid wasting time on exit
             thread_pool.shutdown(wait=False, cancel_futures=True)
+
+    if staged_payload_keys:
+        # Model-specific initializers can dereference logical expert banks that CT replaced
+        # with serialized fields. A fully loaded owner has nothing left to initialize.
+        payload_owners = {key.rpartition(".")[0] for key in staged_payload_keys - excluded_payload_keys}
+        missing_owners = {key.rpartition(".")[0] for key in loading_info.missing_keys}
+        for owner_name in payload_owners - missing_owners:
+            model.get_submodule(owner_name)._is_hf_initialized = True
 
     # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user), but
     # only if it was used, i.e. it matched any weight from the checkpoints

@@ -64,16 +64,6 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
         self.compressor = ModelCompressor.from_compression_config(quantization_config)
 
-    def _validate_staged_checkpoint(self, checkpoint_files):
-        from safetensors import safe_open
-
-        for filename in checkpoint_files or ():
-            if filename.endswith(".safetensors"):
-                with safe_open(filename, framework="pt", device="cpu") as checkpoint:
-                    for key in checkpoint.keys():
-                        if key.endswith("weight_scale_inv"):
-                            raise ValueError(f"Staged loading rejects FP payload {key}")
-
     def validate_environment(self, *args, **kwargs):
         if not is_compressed_tensors_available():
             raise ImportError(
@@ -117,19 +107,54 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             self.use_fp8_kernel = False
 
     def _process_model_before_weight_loading(self, model, **kwargs):
+        from safetensors import safe_open
+
+        from ..modeling_utils import str_to_torch_dtype
+
+        staged = self.quantization_config.source_mode == "staged"
+        config = self.compressor.quantization_config
+        has_fp = config is not None and any(
+            group.weights is not None and group.weights.type == "float" for group in config.config_groups.values()
+        )
+        if staged or has_fp:
+            fields = {}
+            dtypes = {**str_to_torch_dtype, "F8_E8M0": getattr(torch, "float8_e8m0fnu", None)}
+            for filename in kwargs.get("checkpoint_files") or ():
+                if filename.endswith(".safetensors"):
+                    with safe_open(filename, framework="pt", device="cpu") as checkpoint:
+                        for key in checkpoint.keys():
+                            if staged and key.endswith("weight_scale_inv"):
+                                raise ValueError(f"Staged loading rejects foreign payload {key}")
+                            if has_fp:
+                                tensor = checkpoint.get_slice(key)
+                                fields[key] = (tuple(tensor.get_shape()), dtypes[tensor.get_dtype()])
+            self.compressor._fp_checkpoint_fields = fields
         if self.quantization_config.source_mode == "staged":
-            self._validate_staged_checkpoint(kwargs.get("checkpoint_files"))
             self.compressor._staged_targets = self.quantization_config.staged_targets
             self.compressor._staged_ignore = self.quantization_config.staged_ignore
             self.compressor.prepare_compressed_load(model, staged=True)
             model._ct_staged_payload_keys = frozenset(self.compressor._staged_payload_keys)
             return
 
+        if has_fp and not self.use_fp8_kernel:
+            self.compressor.prepare_fp_load(model, dequantize=self.quantization_config.dequantize)
+            model._ct_staged_payload_keys = frozenset(self.compressor._staged_payload_keys)
+
         if self.quantization_config.dequantize:
             # The model stays dense: the `dequantize` load operation runs on every checkpoint weight
             return
         if not self.use_fp8_kernel:
-            self.compressor.prepare_compressed_load(model, staged=False)
+            if has_fp:
+                int_groups = {
+                    name: group
+                    for name, group in config.config_groups.items()
+                    if group.weights is None or group.weights.type != "float"
+                }
+                self.compressor.quantization_config = config.model_copy(update={"config_groups": int_groups})
+            try:
+                self.compressor.prepare_compressed_load(model, staged=False)
+            finally:
+                self.compressor.quantization_config = config
             return
 
         from compressed_tensors.quantization import apply_quantization_config

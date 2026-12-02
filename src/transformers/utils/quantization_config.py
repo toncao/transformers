@@ -1142,15 +1142,18 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         source_mode: str | None = None,
         staged_targets: list[str] | None = None,
         staged_ignore: list[str] | None = None,
+        transform_config: dict[str, Any] | None = None,
         **kwargs,
     ):
         if is_compressed_tensors_available():
             from compressed_tensors.quantization import QuantizationConfig
+            from compressed_tensors.transform import TransformConfig
         else:
             raise ImportError(
                 "compressed-tensors>=0.15.0 is required for compressed-tensors quantization. Please install it with `pip install compressed-tensors>=0.15.0`."
             )
         self.quantization_config = None
+        self.transform_config = TransformConfig.model_validate(transform_config) if transform_config else None
 
         if run_compressed is not None:
             logger.warning_once(
@@ -1241,6 +1244,9 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             quantization_config = self.quantization_config.model_dump()
         else:
             quantization_config["quant_method"] = QuantizationMethod.COMPRESSED_TENSORS
+
+        if self.transform_config is not None:
+            quantization_config["transform_config"] = self.transform_config.model_dump(mode="json")
 
         return quantization_config
 

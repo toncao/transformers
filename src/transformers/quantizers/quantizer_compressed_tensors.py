@@ -179,6 +179,19 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         )
 
         apply_quantization_config(model, ct_config, initialize_compressed_layout=True)
+        if (
+            not self.quantization_config.is_quantization_compressed
+            and self.compressor.transform_config is not None
+            and self.compressor.transform_config.online_bindings
+        ):
+            from compressed_tensors.transform import TransformBase, restore_online_transforms
+
+            restore_online_transforms(model, self.compressor.transform_config)
+            # These ties are added after HF builds its architecture tie mapping.
+            for path, module in model.named_modules():
+                if isinstance(module, TransformBase):
+                    for parameter, source in getattr(module, "_tied_weights_keys", {}).items():
+                        model.all_tied_weights_keys[f"{path}.{parameter}"] = source
         # Packed formats (e.g. int4 `weight_packed`) need the compressed module layout to
         # receive the checkpoint tensors.
         if self.quantization_config.is_quantization_compressed:

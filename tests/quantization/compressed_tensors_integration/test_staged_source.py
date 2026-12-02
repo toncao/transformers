@@ -302,3 +302,36 @@ def test_staged_tie_uses_one_payload_and_overlay(tied_source):
     with lease([secondary]):
         assert secondary.weight is canonical.weight
         assert torch.equal(secondary.weight, expected)
+
+
+def test_dequantize_uses_per_module_mixed_bit_schemes(tmp_path):
+    model = LlamaForCausalLM(
+        LlamaConfig(vocab_size=32, hidden_size=128, intermediate_size=256, num_attention_heads=4, num_hidden_layers=1)
+    ).to(torch.bfloat16)
+    model.config.save_pretrained(tmp_path)
+    state = model.state_dict()
+    fmt = "pack-quantized"
+    codec = BaseCompressor.get_value_from_registry(fmt)
+    groups, expected = {}, {}
+    for owner, bits, size in [(OWNER, 6, 128), (OWNER.replace("q_proj", "k_proj"), 4, 32)]:
+        target = owner if bits == 6 else "re:^" + owner.replace(".", r"\.") + "$"
+        scheme = QuantizationScheme(
+            targets=[target], weights=QuantizationArgs(num_bits=bits, strategy="group", group_size=size), format=fmt
+        )
+        groups[f"int{bits}"] = scheme
+        weight = state.pop(f"{owner}.weight")
+        payload = codec.compress(
+            {"weight": weight, "weight_scale": torch.full((weight.shape[0], 128 // size), 0.01, dtype=weight.dtype)},
+            scheme,
+        )
+        expected[owner] = codec.decompress(payload, scheme)["weight"]
+        state.update({f"{owner}.{key}": value for key, value in payload.items()})
+    save_file(state, tmp_path / "model.safetensors", metadata={"format": "pt"})
+    ModelCompressor(QuantizationConfig(config_groups=groups, format=fmt, quantization_status="compressed")).update_config(
+        tmp_path
+    )
+    loaded = AutoModelForCausalLM.from_pretrained(
+        tmp_path, dtype=torch.bfloat16, quantization_config=CompressedTensorsConfig(dequantize=True)
+    )
+    for owner, weight in expected.items():
+        assert torch.equal(loaded.get_submodule(owner).weight, weight), owner

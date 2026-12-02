@@ -79,6 +79,7 @@ class CompressedTensorsDequantize(ConversionOps):
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         from compressed_tensors.compressors import BaseCompressor
+        from compressed_tensors.utils.match import match_targets
 
         ct_quantization_config = self.hf_quantizer.compressor.quantization_config
         dtype = kwargs["model"].get_parameter(full_layer_name).dtype
@@ -87,7 +88,17 @@ class CompressedTensorsDequantize(ConversionOps):
             # The quantizer's general converter: the keys are the serialized names of one dense module
             state_dict = {name: value[0] if isinstance(value, list) else value for name, value in input_dict.items()}
             if "weight_scale" in state_dict:
-                scheme = self.scheme or get_dense_scheme(ct_quantization_config)
+                scheme = self.scheme
+                if scheme is None:
+                    owner_name = full_layer_name.rpartition(".")[0]
+                    owner = kwargs["model"].get_submodule(owner_name)
+                    schemes = {
+                        target: group
+                        for group in ct_quantization_config.config_groups.values()
+                        for target in group.targets
+                    }
+                    matches = match_targets(owner_name, owner, schemes)
+                    scheme = schemes[matches[0]] if matches else get_dense_scheme(ct_quantization_config)
                 compressor = BaseCompressor.get_value_from_registry(scheme.format or ct_quantization_config.format)
                 state_dict = compressor.decompress(state_dict, scheme)
             return {full_layer_name: state_dict["weight"].to(dtype)}

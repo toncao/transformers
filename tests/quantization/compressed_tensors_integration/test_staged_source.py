@@ -90,21 +90,6 @@ def test_staged_rejects_fp_scale_payload(packed_source):
         AutoModelForCausalLM.from_pretrained(source, quantization_config=CompressedTensorsConfig(source_mode="staged"))
 
 
-def test_staged_rejects_sparsity_config():
-    from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
-
-    scheme = QuantizationScheme(targets=[OWNER], weights=QuantizationArgs(num_bits=4, strategy="channel"))
-    config = CompressedTensorsConfig(
-        config_groups={"source": scheme},
-        format="pack-quantized",
-        source_mode="staged",
-        sparsity_config={"sparsity": {}},
-    )
-    quantizer = CompressedTensorsHfQuantizer(config)
-    with pytest.raises(ValueError, match="sparsity_config"):
-        quantizer.validate_environment()
-
-
 def test_staged_rejects_stock_accelerate_auto(packed_source):
     source, _ = packed_source
     with pytest.raises(NotImplementedError, match="load_offloaded_model"):

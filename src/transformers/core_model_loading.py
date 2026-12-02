@@ -1893,8 +1893,10 @@ def convert_and_load_state_dict_in_model(
         for alias, canonical in payload_aliases.items():
             if canonical not in state_dict and alias in state_dict:
                 payload_sources.setdefault(canonical, alias)
-        fp_dense_payloads = getattr(hf_quantizer.compressor, "_fp_dense_payload_keys", {})
+        fp_dense_payloads = hf_quantizer.compressor._fp_dense_payload_keys
         for key, (_, _, fields, _) in hf_quantizer.compressor._staged_dense.items():
+            if key in fp_dense_payloads:
+                continue
             excluded_payloads[key] = tuple(key + field.removeprefix("weight") for field in fields)
         excluded_payloads.update(fp_dense_payloads)
     excluded_payload_keys = {field for fields in excluded_payloads.values() for field in fields}

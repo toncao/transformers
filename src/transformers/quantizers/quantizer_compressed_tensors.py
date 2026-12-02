@@ -46,7 +46,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
     Otherwise the model goes through the regular compressed-tensors route: `dequantize=True`
     dequantizes the weights at load time, while `dequantize=False` leaves them compressed and lets
-    compressed-tensors decompress them on the first forward pass.
+    compressed-tensors decode FP weights transiently on each forward and decompress INT weights
+    on the first forward pass.
     """
 
     requires_calibration = True
@@ -130,7 +131,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                                 tensor = checkpoint.get_slice(key)
                                 fields[key] = (tuple(tensor.get_shape()), dtypes[tensor.get_dtype()])
             self.compressor._fp_checkpoint_fields = fields
-        if self.quantization_config.source_mode == "staged":
+        if staged:
             self.compressor._staged_targets = self.quantization_config.staged_targets
             self.compressor._staged_ignore = self.quantization_config.staged_ignore
             self.compressor.prepare_compressed_load(model, staged=True)

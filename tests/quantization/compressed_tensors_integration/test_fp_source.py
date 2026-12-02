@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import pytest
 import torch
 from compressed_tensors.compressors import BaseCompressor, ModelCompressor
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 from compressed_tensors.offload import load_offloaded_model
 from compressed_tensors.offload.source import lease
 from compressed_tensors.quantization import QuantizationArgs, QuantizationConfig, QuantizationScheme
@@ -18,10 +19,23 @@ BANK = "gate_up_proj"
 
 
 @pytest.fixture(
-    params=["nvfp4-pack-quantized", "mxfp4-pack-quantized", "mxfp8-quantized", "tensor", "channel", "block"]
+    params=[
+        "nvfp4-pack-quantized",
+        "mxfp4-pack-quantized",
+        "mxfp8-quantized",
+        pytest.param(
+            "mxfp8-native",
+            marks=pytest.mark.skipif(not hasattr(torch, "float8_e8m0fnu"), reason="requires native E8M0"),
+        ),
+        "tensor",
+        "channel",
+        "block",
+    ]
 )
 def fp_bank(request):
     fmt = request.param
+    if fmt == "mxfp8-native":
+        fmt = "mxfp8-quantized"
     packed = fmt.endswith("pack-quantized")
     if fmt in {"tensor", "channel", "block"}:
         kwargs = {"block_structure": [8, 16]} if fmt == "block" else {}
@@ -42,7 +56,13 @@ def fp_bank(request):
         code = torch.tensor([0x76, 0x21], dtype=torch.uint8).repeat(32, 8)
     else:
         code = torch.tensor([0.5, 1.0]).repeat(32, 16).to(torch.float8_e4m3fn)
-    fields = {code_key: torch.stack((code, code)), "weight_scale": torch.stack((scale, scale))}
+    other_scale = scale if fmt.startswith("nvfp4") else scale.roll(1, dims=0)
+    if request.param == "tensor":
+        other_scale = scale * 2
+    scales = torch.stack((scale, other_scale))
+    if request.param == "mxfp8-native":
+        scales = scales.view(torch.float8_e8m0fnu)
+    fields = {code_key: torch.stack((code, code)), "weight_scale": scales}
     if fmt.startswith("nvfp4"):
         fields["weight_global_scale"] = torch.tensor([0.994, 2.0])
     compressor = BaseCompressor.get_value_from_registry(fmt)
@@ -120,3 +140,31 @@ def test_convert_per_expert_fp(fp_bank):
     output = CompressedTensorsDequantize(quantizer, scheme).convert(input_dict, [], [], BANK, model=model)
     key = "weight_packed" if scheme.format.endswith("pack-quantized") else "weight"
     assert torch.equal(output[f"experts.*.gate_proj.{key}"].to(expected.dtype), expected)
+
+
+def test_convert_per_expert_asymmetric_int4():
+    scheme = QuantizationScheme(
+        targets=[BANK],
+        weights=QuantizationArgs(num_bits=4, type="int", symmetric=False, strategy="group", group_size=4),
+        format="pack-quantized",
+    )
+    config = CompressedTensorsConfig(config_groups={"source": scheme}, format=scheme.format, dequantize=True)
+    quantizer = CompressedTensorsHfQuantizer(config)
+    compressor = BaseCompressor.get_value_from_registry(scheme.format)
+    codes = torch.arange(-8, 8, dtype=torch.int8).reshape(2, 8)
+    zero_point = torch.tensor([[1, 2], [3, 4]], dtype=torch.int8)
+    fields = {
+        "weight_packed": [pack_to_int32(codes, 4), pack_to_int32(codes.flip(1), 4)],
+        "weight_shape": [torch.tensor([2, 8])] * 2,
+        "weight_scale": [torch.tensor([[1.0, 2.0], [3.0, 4.0]])] * 2,
+        "weight_zero_point": [pack_to_int32(zero_point * sign, 4, packed_dim=0) for sign in (1, -1)],
+        "weight_g_idx": [torch.arange(8, dtype=torch.int32) % 2, (torch.arange(8, dtype=torch.int32) + 1) % 2],
+    }
+    expected = torch.stack(
+        [compressor.decompress({key: value[i] for key, value in fields.items()}, scheme)["weight"] for i in range(2)]
+    )
+    model = torch.nn.Module()
+    model.register_parameter(BANK, torch.nn.Parameter(torch.empty_like(expected)))
+    input_dict = {f"experts.*.gate_proj.{key}": value for key, value in fields.items()}
+    output = CompressedTensorsDequantize(quantizer, scheme).convert(input_dict, [], [], BANK, model=model)
+    assert torch.equal(output["experts.*.gate_proj.weight_packed"], expected)

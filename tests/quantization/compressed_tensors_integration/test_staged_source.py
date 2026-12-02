@@ -90,14 +90,6 @@ def test_staged_rejects_fp_scale_payload(packed_source):
         AutoModelForCausalLM.from_pretrained(source, quantization_config=CompressedTensorsConfig(source_mode="staged"))
 
 
-def test_staged_rejects_stock_accelerate_auto(packed_source):
-    source, _ = packed_source
-    with pytest.raises(NotImplementedError, match="load_offloaded_model"):
-        AutoModelForCausalLM.from_pretrained(
-            source, device_map="auto", quantization_config=CompressedTensorsConfig(source_mode="staged")
-        )
-
-
 @pytest.mark.requires_lease
 def test_staged_payload_and_leased_forward(packed_source):
     from compressed_tensors.offload import load_offloaded_model
@@ -125,7 +117,18 @@ def test_staged_payload_and_leased_forward(packed_source):
         assert torch.equal(owner(x), torch.nn.functional.linear(x, expected))
 
 
-def test_staged_ct_wrapper_rejects_device_cache(packed_source, monkeypatch):
+@pytest.mark.parametrize("tier", ["accelerate", "device-cache"])
+def test_staged_ct_wrapper_rejects_device_cache(packed_source, monkeypatch, tier):
+    source, _ = packed_source
+    if tier == "accelerate":
+        with pytest.raises(NotImplementedError, match="load_offloaded_model"):
+            AutoModelForCausalLM.from_pretrained(
+                source,
+                device_map="auto",
+                quantization_config=CompressedTensorsConfig(source_mode="staged"),
+            )
+        return
+
     from compressed_tensors.compressors.model_compressors import model_compressor
     from compressed_tensors.offload import load_offloaded_model
     from compressed_tensors.offload.cache import DeviceCache, OffloadCache
@@ -136,7 +139,6 @@ def test_staged_ct_wrapper_rejects_device_cache(packed_source, monkeypatch):
     monkeypatch.setattr(model_compressor, "attach_descriptor", attach)
     # Exercise the real Accelerate-to-CT conversion without using a GPU.
     monkeypatch.setattr(OffloadCache, "cls_from_device", staticmethod(lambda device: DeviceCache))
-    source, _ = packed_source
     with (
         load_offloaded_model(),
         pytest.raises(NotImplementedError, match="Unsupported staged offload tier: DeviceCache"),

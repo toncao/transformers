@@ -92,3 +92,148 @@ def test_staged_payload_and_leased_forward(packed_source):
     with lease([owner]):
         assert torch.equal(owner.weight, expected)
         assert torch.equal(owner(x), torch.nn.functional.linear(x, expected))
+
+
+def test_staged_exclusion_placed_on_ct_disk(packed_source, tmp_path):
+    from compressed_tensors.offload import load_offloaded_model
+    from compressed_tensors.offload.cache import DiskCache
+    from safetensors.torch import load_file
+
+    source, expected = packed_source
+    offload = tmp_path / "offload"
+    with load_offloaded_model():
+        model = AutoModelForCausalLM.from_pretrained(
+            source,
+            dtype=torch.bfloat16,
+            device_map={
+                "model.embed_tokens": "cpu",
+                "model.layers": "disk",
+                "model.norm": "cpu",
+                "model.rotary_emb": "cpu",
+                "lm_head": "cpu",
+            },
+            offload_folder=offload,
+            quantization_config=CompressedTensorsConfig(source_mode="staged", staged_ignore=[OWNER]),
+        )
+    cache = model.get_submodule(OWNER)._parameters
+    assert isinstance(cache, DiskCache)
+    assert set(cache) == {"weight", "bias"}
+    assert torch.equal(cache["weight"], expected)
+    stored = offload / f"{OWNER}.weight.safetensors"
+    assert {path.name for path in offload.glob(f"{OWNER}.*.safetensors")} == {stored.name}
+    assert torch.equal(load_file(stored)[f"{OWNER}.weight"], expected)
+
+
+def test_named_bank_payload_bypasses_conversion(packed_source, monkeypatch):
+    from safetensors.torch import load_file
+
+    from transformers import modeling_utils
+    from transformers.core_model_loading import Transpose, WeightConverter, WeightRenaming
+
+    class BankLlama(LlamaForCausalLM):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model.norm.register_parameter("bank", torch.nn.Parameter(torch.empty(2, 4, 32)))
+
+    def attach(module, desc):
+        vars(module).setdefault("_ct_source", {})[desc.name] = desc
+
+    source, _ = packed_source
+    state = load_file(source / "model.safetensors")
+    native = torch.arange(1024, dtype=torch.float32).reshape(32, 32).div(32).to(torch.bfloat16)
+    native_owner = "model.layers.0.self_attn.o_proj"
+    state[f"{native_owner}.legacy_weight"] = native.T.contiguous()
+    del state[f"{native_owner}.weight"]
+    bank = "model.norm.bank"
+    bank_payload = {
+        f"{bank}_packed": torch.arange(32, dtype=torch.int32).reshape(2, 4, 4),
+        f"{bank}_scale": torch.full((2, 4, 1), 0.125, dtype=torch.bfloat16),
+        f"{bank}_shape": torch.tensor([2, 4, 32]),
+    }
+    state.update(bank_payload)
+    save_file(state, source / "model.safetensors", metadata={"format": "pt"})
+    config = LlamaConfig.from_pretrained(source).quantization_config
+    compressor = ModelCompressor(QuantizationConfig.model_validate(config))
+    compressor.quantization_config.config_groups["bank"] = QuantizationScheme(
+        targets=[bank], weights=QuantizationArgs(num_bits=4, strategy="channel"), format="pack-quantized"
+    )
+    compressor.update_config(source)
+    conversions = [
+        WeightRenaming(source_patterns=r"bank_packed$", target_patterns="renamed_packed"),
+        WeightConverter(source_patterns=r"bank_scale$", target_patterns="converted_scale", operations=[Transpose()]),
+        WeightConverter(source_patterns=r"legacy_weight$", target_patterns="weight", operations=[Transpose()]),
+    ]
+    monkeypatch.setattr(modeling_utils, "get_model_conversion_mapping", lambda *_: conversions)
+    monkeypatch.setattr("compressed_tensors.compressors.model_compressors.model_compressor.attach_descriptor", attach)
+    model = BankLlama.from_pretrained(
+        source, dtype=torch.bfloat16, quantization_config=CompressedTensorsConfig(source_mode="staged")
+    )
+    assert torch.equal(model.get_submodule(native_owner).weight, native)
+    assert not hasattr(model.model.norm, "bank")
+    for key, payload_tensor in bank_payload.items():
+        assert torch.equal(model.state_dict()[key], payload_tensor)
+
+
+TIED_OWNER = "model.layers.0.self_attn.o_proj"
+
+
+class TiedProjectionLlama(LlamaForCausalLM):
+    _tied_weights_keys = {f"{TIED_OWNER}.weight": f"{OWNER}.weight"}
+
+
+@pytest.fixture
+def tied_source(packed_source):
+    from safetensors.torch import load_file
+
+    source, expected = packed_source
+    config = LlamaConfig.from_pretrained(source)
+    config.tie_word_embeddings = True
+    config.save_pretrained(source)
+    compressor = ModelCompressor(QuantizationConfig.model_validate(config.quantization_config))
+    compressor.quantization_config.config_groups["source"].targets.append(TIED_OWNER)
+    compressor.update_config(source)
+    state = load_file(source / "model.safetensors")
+    del state[f"{TIED_OWNER}.weight"]
+    for key in list(state):
+        if key.startswith(f"{OWNER}.weight_"):
+            state[key.replace(OWNER, TIED_OWNER, 1)] = state.pop(key)
+    save_file(state, source / "model.safetensors", metadata={"format": "pt"})
+    return source, expected
+
+
+def test_partial_staged_tie_rejected(tied_source):
+    source, _ = tied_source
+    with pytest.raises(ValueError, match="Inconsistent staged selection"):
+        TiedProjectionLlama.from_pretrained(
+            source, quantization_config=CompressedTensorsConfig(source_mode="staged", staged_ignore=[TIED_OWNER])
+        )
+
+
+def test_excluded_tie_restores_parameter_identity(tied_source):
+    source, expected = tied_source
+    model = TiedProjectionLlama.from_pretrained(
+        source,
+        dtype=torch.bfloat16,
+        quantization_config=CompressedTensorsConfig(source_mode="staged", staged_targets=[]),
+    )
+    canonical, secondary = (model.get_submodule(path) for path in (OWNER, TIED_OWNER))
+    assert secondary.weight is canonical.weight
+    assert torch.equal(canonical.weight, expected)
+
+
+@pytest.mark.requires_lease
+@pytest.mark.requires_codecs
+def test_staged_tie_uses_one_payload_and_overlay(tied_source):
+    from compressed_tensors.offload.source import lease
+
+    source, expected = tied_source
+    model = TiedProjectionLlama.from_pretrained(
+        source, dtype=torch.bfloat16, quantization_config=CompressedTensorsConfig(source_mode="staged")
+    )
+    canonical, secondary = (model.get_submodule(path) for path in (OWNER, TIED_OWNER))
+    assert canonical._ct_source_aliases["weight"] is secondary._ct_source_aliases["weight"]
+    assert set(dict(canonical.named_parameters())) == set(canonical._ct_source["weight"].payload_keys)
+    assert not list(secondary.parameters())
+    with lease([secondary]):
+        assert secondary.weight is canonical.weight
+        assert torch.equal(secondary.weight, expected)

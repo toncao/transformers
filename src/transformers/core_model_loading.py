@@ -1884,27 +1884,43 @@ def convert_and_load_state_dict_in_model(
 
     staged_payload_keys = getattr(model, "_ct_staged_payload_keys", ())
     excluded_payloads = {}
+    payload_aliases = {}
+    payload_sources = {}
     if staged_payload_keys:
+        payload_aliases = hf_quantizer.compressor._staged_payload_aliases
+        for alias, canonical in payload_aliases.items():
+            if canonical not in state_dict and alias in state_dict:
+                payload_sources.setdefault(canonical, alias)
         for key, (_, _, fields, _) in hf_quantizer.compressor._staged_dense.items():
             excluded_payloads[key] = tuple(key + field.removeprefix("weight") for field in fields)
     excluded_payload_keys = {field for fields in excluded_payloads.values() for field in fields}
     if disk_offload_index is not None:
-        for key in set(staged_payload_keys).union(excluded_payloads):
-            disk_offload_index.pop(key, None)
+        # The Accelerate index was built with stock renaming, so a payload entry
+        # may have been indexed under an unrelated model parameter's name.
+        for target, entry in list(disk_offload_index.items()):
+            source = entry.get("weight_name")
+            if target in excluded_payloads or (
+                (target in staged_payload_keys or source in staged_payload_keys) and target != source
+            ):
+                del disk_offload_index[target]
     for key, fields in excluded_payloads.items():
         mapping = WeightRenaming(key, key)
         for field in fields:
-            mapping.add_tensor(key, field, field, spawn_materialize(None, state_dict[field], "cpu"))
+            source = payload_sources.get(field, field)
+            mapping.add_tensor(key, field, field, spawn_materialize(None, state_dict[source], "cpu"))
         param_name_to_load[key] = mapping
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        if original_key in excluded_payload_keys:
+        canonical = payload_aliases.get(original_key, original_key)
+        if canonical in excluded_payload_keys or (
+            canonical != original_key and payload_sources.get(canonical) != original_key
+        ):
             continue
         # 1. Rename the key according to all renaming and weight conversion patterns.
         staged_payload = original_key in staged_payload_keys
         if staged_payload:
-            renamed_key, source_pattern = original_key, None
+            renamed_key, source_pattern = canonical, None
         else:
             renamed_key, source_pattern = rename_source_key(
                 original_key, renamings, converters, base_model_prefix, meta_model_state_dict
@@ -1996,13 +2012,17 @@ def convert_and_load_state_dict_in_model(
         for first_param_name, mapping in tqdm(param_name_to_load.items(), desc="Loading weights"):
             try:
                 if first_param_name in excluded_payloads:
-                    tensors = mapping.materialize_tensors()
-                    realized_value = {
-                        first_param_name: hf_quantizer.compressor.decode_excluded_staged_weight(
+                    if torch.device(get_device(device_map, first_param_name, valid_torch_device=True)).type == "meta":
+                        # CT's non-source ranks only need the final BF16 layout.
+                        decoded = meta_model_state_dict[first_param_name]
+                    else:
+                        tensors = mapping.materialize_tensors()
+                        decoded = hf_quantizer.compressor.decode_excluded_staged_weight(
                             first_param_name, [tensors[field][0] for field in excluded_payloads[first_param_name]]
                         )
-                    }
-                    del tensors
+                        del tensors
+                    realized_value = {first_param_name: decoded}
+                    del decoded
                 else:
                     realized_value = mapping.convert(
                         first_param_name,

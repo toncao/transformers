@@ -25,10 +25,7 @@ LOAD_CASES = [
         for fmt in ("nvfp4-pack-quantized", "mxfp8-quantized")
         for mode in ("eager", "compressed", "staged", "excluded")
     ],
-    *[
-        (fmt, "eager")
-        for fmt in ("mxfp4-pack-quantized", "tensor", "channel", "block")
-    ],
+    *[(fmt, "eager") for fmt in ("mxfp4-pack-quantized", "tensor", "channel", "block")],
 ]
 CONVERT_CASES = [
     "nvfp4-pack-quantized",
@@ -36,9 +33,7 @@ CONVERT_CASES = [
     "mxfp8-quantized",
     pytest.param(
         "mxfp8-native",
-        marks=pytest.mark.skipif(
-            not hasattr(torch, "float8_e8m0fnu"), reason="requires native E8M0"
-        ),
+        marks=pytest.mark.skipif(not hasattr(torch, "float8_e8m0fnu"), reason="requires native E8M0"),
     ),
     "tensor",
     "channel",
@@ -70,22 +65,13 @@ def fp_bank(request):
                 "weight_packed": pack_to_int32(values, 4),
                 "weight_shape": torch.tensor([2, 8]),
                 "weight_scale": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
-                "weight_zero_point": pack_to_int32(
-                    zero_point * sign, 4, packed_dim=0
-                ),
+                "weight_zero_point": pack_to_int32(zero_point * sign, 4, packed_dim=0),
                 "weight_g_idx": (torch.arange(8, dtype=torch.int32) + index) % 2,
             }
-            for index, (values, sign) in enumerate(
-                ((codes, 1), (codes.flip(1), -1))
-            )
+            for index, (values, sign) in enumerate(((codes, 1), (codes.flip(1), -1)))
         ]
-        fields = {
-            key: torch.stack([matrix[key] for matrix in matrices])
-            for key in matrices[0]
-        }
-        expected = torch.stack(
-            [compressor.decompress(matrix, scheme)["weight"] for matrix in matrices]
-        )
+        fields = {key: torch.stack([matrix[key] for matrix in matrices]) for key in matrices[0]}
+        expected = torch.stack([compressor.decompress(matrix, scheme)["weight"] for matrix in matrices])
         return scheme, fields, expected
     if fmt == "mxfp8-native":
         fmt = "mxfp8-quantized"

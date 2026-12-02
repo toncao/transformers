@@ -13,7 +13,7 @@ OWNER = "model.layers.0.self_attn.q_proj"
 @pytest.fixture
 def packed_source(tmp_path):
     model = LlamaForCausalLM(
-        LlamaConfig(hidden_size=32, intermediate_size=64, num_attention_heads=4, num_hidden_layers=1)
+        LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=64, num_attention_heads=4, num_hidden_layers=1)
     ).to(torch.bfloat16)
     model.config.save_pretrained(tmp_path)
     scheme = QuantizationScheme(
@@ -241,7 +241,7 @@ def test_named_bank_payload_bypasses_conversion(packed_source, monkeypatch):
         assert torch.equal(model.state_dict()[key], payload_tensor)
 
 
-TIED_OWNER = "model.layers.0.self_attn.o_proj"
+TIED_OWNER = "lm_head"
 
 
 class TiedProjectionLlama(LlamaForCausalLM):
@@ -297,15 +297,19 @@ def test_staged_tie_uses_one_payload_and_overlay(tied_source):
     source, expected = tied_source
     with load_offloaded_model(TiedProjectionLlama):
         model = TiedProjectionLlama.from_pretrained(
-            source, dtype=torch.bfloat16, quantization_config=CompressedTensorsConfig(source_mode="staged")
+            source,
+            device_map="auto_offload",
+            dtype=torch.bfloat16,
+            quantization_config=CompressedTensorsConfig(source_mode="staged"),
         )
     canonical, secondary = (model.get_submodule(path) for path in (OWNER, TIED_OWNER))
     assert canonical._ct_source_aliases["weight"] is secondary._ct_source_aliases["weight"]
     assert set(dict(canonical.named_parameters())) == set(canonical._ct_source["weight"].payload_keys)
     assert not list(secondary.parameters())
     with lease([secondary]):
-        assert secondary.weight is canonical.weight
         assert torch.equal(secondary.weight, expected)
+        with lease([canonical]):
+            assert secondary.weight is canonical.weight
 
 
 def test_dequantize_uses_per_module_mixed_bit_schemes(tmp_path):

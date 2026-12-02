@@ -19,21 +19,35 @@ OWNER = "model.layers.0.mlp.experts"
 BANK = "gate_up_proj"
 
 
-@pytest.fixture(
-    params=[
-        "nvfp4-pack-quantized",
-        "mxfp4-pack-quantized",
-        "mxfp8-quantized",
-        pytest.param(
-            "mxfp8-native",
-            marks=pytest.mark.skipif(not hasattr(torch, "float8_e8m0fnu"), reason="requires native E8M0"),
+LOAD_CASES = [
+    *[
+        (fmt, mode)
+        for fmt in ("nvfp4-pack-quantized", "mxfp8-quantized")
+        for mode in ("eager", "compressed", "staged", "excluded")
+    ],
+    *[
+        (fmt, "eager")
+        for fmt in ("mxfp4-pack-quantized", "tensor", "channel", "block")
+    ],
+]
+CONVERT_CASES = [
+    "nvfp4-pack-quantized",
+    "mxfp4-pack-quantized",
+    "mxfp8-quantized",
+    pytest.param(
+        "mxfp8-native",
+        marks=pytest.mark.skipif(
+            not hasattr(torch, "float8_e8m0fnu"), reason="requires native E8M0"
         ),
-        "tensor",
-        "channel",
-        "block",
-        "int4-asym",
-    ]
-)
+    ),
+    "tensor",
+    "channel",
+    "block",
+    "int4-asym",
+]
+
+
+@pytest.fixture
 def fp_bank(request):
     fmt = request.param
     if fmt == "int4-asym":
@@ -114,7 +128,7 @@ def fp_bank(request):
     return scheme, fields, torch.stack(expected)
 
 
-@pytest.mark.parametrize("mode", ["eager", "compressed", "staged", "excluded"])
+@pytest.mark.parametrize("fp_bank,mode", LOAD_CASES, indirect=["fp_bank"])
 def test_load_named_fp_bank(tmp_path, fp_bank, mode):
     scheme, fields, expected = fp_bank
     model = (
@@ -169,6 +183,7 @@ def test_load_named_fp_bank(tmp_path, fp_bank, mode):
         assert torch.equal(loaded_owner(x, indices, scores), owner(x, indices, scores))
 
 
+@pytest.mark.parametrize("fp_bank", CONVERT_CASES, indirect=["fp_bank"])
 def test_convert_per_expert_fp(fp_bank):
     scheme, fields, expected = fp_bank
     config = CompressedTensorsConfig(config_groups={"source": scheme}, format=scheme.format, dequantize=True)

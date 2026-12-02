@@ -72,6 +72,30 @@ def test_staged_ignore_loads_native_bf16(packed_source):
     assert not hasattr(owner, "quantization_scheme")
 
 
+def test_staged_rejects_fp_scale_payload(tmp_path):
+    from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+
+    save_file({"model.layers.0.weight_scale_inv": torch.ones(1)}, tmp_path / "model.safetensors")
+    quantizer = CompressedTensorsHfQuantizer(CompressedTensorsConfig(source_mode="staged"))
+    with pytest.raises(ValueError, match="weight_scale_inv"):
+        quantizer._validate_staged_checkpoint([str(tmp_path / "model.safetensors")])
+
+
+def test_staged_rejects_sparsity_config():
+    from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+
+    scheme = QuantizationScheme(targets=[OWNER], weights=QuantizationArgs(num_bits=4, strategy="channel"))
+    config = CompressedTensorsConfig(
+        config_groups={"source": scheme},
+        format="pack-quantized",
+        source_mode="staged",
+        sparsity_config={"sparsity": {}},
+    )
+    quantizer = CompressedTensorsHfQuantizer(config)
+    with pytest.raises(ValueError, match="sparsity_config"):
+        quantizer.validate_environment()
+
+
 def test_staged_rejects_stock_accelerate_auto(packed_source):
     source, _ = packed_source
     with pytest.raises(NotImplementedError, match="load_offloaded_model"):

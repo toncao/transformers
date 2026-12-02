@@ -60,7 +60,16 @@ def test_dequantize_preserves_nontrivial_group_map(packed_source):
 
 @pytest.mark.parametrize(
     "device",
-    ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+    [
+        "cpu",
+        pytest.param(
+            "cuda:0",
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+            ],
+        ),
+    ],
 )
 def test_staged_ignore_loads_native_bf16(packed_source, device):
     source, expected = packed_source

@@ -85,6 +85,7 @@ max-complexity = 75
 addopts = "--doctest-glob='**/*.md'"
 doctest_optionflags="NUMBER NORMALIZE_WHITESPACE ELLIPSIS"
 markers = [
+    "gpu: requires one visible GPU",
     "requires_lease: exercises staged loading with the real source lease",
     "requires_codecs: exercises staged loading with registered source codecs",
     "all_flash_attn_test: marks tests related to all mainline flash attentions at once (deselect with '-m \"not all_flash_attn_test\"')",

@@ -163,6 +163,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             "weight_zero_point",
             "weight_global_scale",
             "weight_packed",
+            "weight_g_idx",
             "weight_shape",
         ]
     }

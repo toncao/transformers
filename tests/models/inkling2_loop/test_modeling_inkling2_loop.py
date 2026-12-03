@@ -119,6 +119,25 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     # `copy.deepcopy` of the cache layers appended for the loop layers in `forward` fails on export's fake tensors
     test_torch_exportable = False
 
+    @require_torch_gpu
+    def test_inkling_flex_matches_eager_with_padding(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        with tempfile.TemporaryDirectory() as directory:
+            Inkling2LoopForCausalLM(config).save_pretrained(directory)
+            eager = Inkling2LoopForCausalLM.from_pretrained(
+                directory, dtype=torch.bfloat16, attn_implementation="eager"
+            ).to(torch_device)
+            flex = Inkling2LoopForCausalLM.from_pretrained(
+                directory, dtype=torch.bfloat16, attn_implementation="inkling_flex"
+            ).to(torch_device)
+        input_ids = torch.arange(16, device=torch_device).reshape(2, 8) % config.vocab_size
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[1, -3:] = 0
+        with torch.no_grad():
+            expected = eager(input_ids, attention_mask=attention_mask, use_cache=False).logits
+            actual = flex(input_ids, attention_mask=attention_mask, use_cache=False).logits
+        torch.testing.assert_close(actual.float(), expected.float(), atol=0.012, rtol=0.025)
+
     def test_message_input_checkpoint_saves_only_inputs(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         config._attn_implementation = "eager"

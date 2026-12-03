@@ -122,6 +122,8 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     @require_torch_gpu
     def test_inkling_flex_matches_eager_with_padding(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.sliding_window_size = 4
+        config.rel_extent = 3
         with tempfile.TemporaryDirectory() as directory:
             Inkling2LoopForCausalLM(config).save_pretrained(directory)
             eager = Inkling2LoopForCausalLM.from_pretrained(

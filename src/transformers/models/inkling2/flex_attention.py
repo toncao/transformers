@@ -1,7 +1,8 @@
 """FlexAttention for Inkling’s relative-position table and per-query attention sink."""
 
+from functools import cache
+
 import torch
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -38,12 +39,24 @@ class SlidingMask:
         return (kv_idx == 0) | ((distance >= 0) & (distance < self.window))
 
 
-compiled_flex = torch.compile(flex_attention, dynamic=True)
+def residual_attention_implementation(implementation):
+    return "eager" if implementation == INKLING_FLEX else implementation
+
+
+@cache
+def compiled_flex():
+    from torch.nn.attention.flex_attention import flex_attention
+
+    return torch.compile(flex_attention, dynamic=True, fullgraph=True)
+
+
 block_masks = {}
 
 
 def block_mask(length: int, window: int | None, device: torch.device):
     """BlockMask for `length` queries over the sink key plus `length` real keys."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
     key = (length, window, device)
     if key not in block_masks:
         mask_mod = causal_mask if window is None else SlidingMask(window)
@@ -69,7 +82,7 @@ def inkling_flex_attention(
     sink = sinks.squeeze(-1)
     batch, kv_heads, length, head_dim = k.shape
     zeros = k.new_zeros(batch, kv_heads, 1, head_dim)
-    output = compiled_flex(
+    output = compiled_flex()(
         q,
         torch.cat([zeros, k], dim=2),
         torch.cat([zeros, v], dim=2),

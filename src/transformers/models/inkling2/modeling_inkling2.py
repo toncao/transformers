@@ -899,9 +899,7 @@ class Inkling2BlockAttentionResidual(nn.Module):
         query_states = self.query.float().view(-1, hidden_size).expand(*stacked_states.shape[:-2], -1, -1)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            "eager"
-            if self.config._attn_implementation == inkling_flex.INKLING_FLEX
-            else self.config._attn_implementation,
+            inkling_flex.residual_attention_implementation(self.config._attn_implementation),
             eager_attention_forward,
         )
 

@@ -27,6 +27,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import transformers.models.inkling2.flex_attention as inkling_flex
+
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
@@ -169,7 +171,10 @@ class Inkling2LoopMessageAttentionResidual(
         query_states = self.query[loop_layer_idx].float()
         query_states = query_states.expand(*stacked_states.shape[:-2], -1, -1)
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
+            "eager"
+            if self.config._attn_implementation == inkling_flex.INKLING_FLEX
+            else self.config._attn_implementation,
+            eager_attention_forward,
         )
         attn_output, _ = attention_interface(
             self, query_states, stacked_states, stacked_states, None, scaling=hidden_size**-0.5
@@ -269,6 +274,8 @@ class Inkling2LoopRelativePositionBias(nn.Module):
 
         # relative_states: [batch, q_len, num_heads, d_rel] -> bias: [batch, num_heads, q_len, kv_len]
         rel_logits = (relative_states @ self.proj).transpose(1, 2)
+        if relative_distance is None:
+            return rel_logits
         gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
         position_bias = rel_logits.gather(-1, gather_index)
         return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
@@ -892,7 +899,10 @@ class Inkling2LoopBlockAttentionResidual(nn.Module):
         query_states = self.query.float().view(-1, hidden_size).expand(*stacked_states.shape[:-2], -1, -1)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
+            "eager"
+            if self.config._attn_implementation == inkling_flex.INKLING_FLEX
+            else self.config._attn_implementation,
+            eager_attention_forward,
         )
 
         attn_output, _ = attention_interface(
@@ -1369,6 +1379,10 @@ class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        use_flex = self.config._attn_implementation == inkling_flex.INKLING_FLEX
+        if use_flex and (use_cache or cache is not None):
+            raise ValueError("Inkling FlexAttention does not support KV caching")
+        supplied_position_ids = position_ids is not None
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
@@ -1385,14 +1399,21 @@ class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
                 "cache": cache,
                 "position_ids": position_ids,
             }
-            causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
-            }
+            if use_flex and (attention_mask is not None or not supplied_position_ids):
+                causal_mask_mapping = {
+                    "full_attention": attention_mask,
+                    "sliding_attention": attention_mask,
+                    "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+                }
+            else:
+                causal_mask_mapping = {
+                    "full_attention": create_causal_mask(**mask_kwargs),
+                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                    "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+                }
         relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+            "full_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=False),
+            "sliding_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=True),
         }
 
         loop_start = self.config.loop_layer_index_start

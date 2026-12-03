@@ -212,9 +212,7 @@ class Inkling2LoopMessageAttentionResidual(GradientCheckpointingLayer, Inkling2B
         query_states = self.query[loop_layer_idx].float()
         query_states = query_states.expand(*stacked_states.shape[:-2], -1, -1)
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            "eager"
-            if self.config._attn_implementation == inkling_flex.INKLING_FLEX
-            else self.config._attn_implementation,
+            inkling_flex.residual_attention_implementation(self.config._attn_implementation),
             eager_attention_forward,
         )
         attn_output, _ = attention_interface(

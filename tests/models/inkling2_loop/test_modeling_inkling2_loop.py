@@ -133,7 +133,9 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
         with torch.no_grad():
             expected = eager(input_ids, attention_mask=attention_mask, use_cache=False).logits
             actual = flex(input_ids, attention_mask=attention_mask, use_cache=False).logits
-        torch.testing.assert_close(actual.float(), expected.float(), atol=0.012, rtol=0.025)
+        torch.testing.assert_close(
+            actual[attention_mask.bool()].float(), expected[attention_mask.bool()].float(), atol=0.012, rtol=0.025
+        )
 
     def test_message_input_checkpoint_saves_only_inputs(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

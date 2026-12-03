@@ -133,10 +133,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                     if group.weights is None or group.weights.type != "float"
                 }
                 self.compressor.quantization_config = config.model_copy(update={"config_groups": int_groups})
-            try:
-                self.compressor.prepare_compressed_load(model)
-            finally:
-                self.compressor.quantization_config = config
+            self.compressor.prepare_compressed_load(model)
+            self.compressor.quantization_config = config
 
         else:
             from compressed_tensors.quantization import apply_quantization_config

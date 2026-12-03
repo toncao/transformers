@@ -72,24 +72,6 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 "`pip install compressed-tensors>=0.15.0`"
             )
 
-        if self.quantization_config.source_mode == "staged":
-            self.compressor.validate_staged_config()
-            from compressed_tensors.offload.load import _ct_offloaded_load
-
-            device_map = kwargs.get("device_map")
-            if not _ct_offloaded_load.get() and (
-                isinstance(device_map, str)
-                or isinstance(device_map, dict)
-                and (len(set(device_map.values())) > 1 or "disk" in device_map.values())
-            ):
-                raise NotImplementedError(
-                    'Staged Accelerate dispatch requires CT load_offloaded_model and device_map="auto_offload"'
-                )
-            if self.quantization_config.sparsity_config:
-                raise ValueError("Staged loading rejects sparsity_config")
-            self.use_fp8_kernel = False
-            return
-
         # `use_optimized_inference` has been resolved against the checkpoint by
         # `CompressedTensorsConfig.post_init`; what is left to check is whether the hardware can run
         # the kernels. When it cannot, the model goes through the regular compressed-tensors route.
@@ -112,35 +94,33 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
         from ..modeling_utils import str_to_torch_dtype
 
-        staged = self.quantization_config.source_mode == "staged"
         config = self.compressor.quantization_config
         has_fp = config is not None and any(
             group.weights is not None and group.weights.type == "float" and (group.format or config.format) != "dense"
             for group in config.config_groups.values()
         )
-        if staged or has_fp:
+        if has_fp:
             fields = {}
             dtypes = {**str_to_torch_dtype, "F8_E8M0": getattr(torch, "float8_e8m0fnu", None)}
             for filename in kwargs.get("checkpoint_files") or ():
                 if filename.endswith(".safetensors"):
                     with safe_open(filename, framework="pt", device="cpu") as checkpoint:
                         for key in checkpoint.keys():
-                            if staged and key.endswith("weight_scale_inv"):
-                                raise ValueError(f"Staged loading rejects foreign payload {key}")
-                            if has_fp:
-                                tensor = checkpoint.get_slice(key)
-                                fields[key] = (tuple(tensor.get_shape()), dtypes[tensor.get_dtype()])
+                            tensor = checkpoint.get_slice(key)
+                            fields[key] = (tuple(tensor.get_shape()), dtypes[tensor.get_dtype()])
             self.compressor._fp_checkpoint_fields = fields
-        if staged:
-            self.compressor._staged_targets = self.quantization_config.staged_targets
-            self.compressor._staged_ignore = self.quantization_config.staged_ignore
-            self.compressor.prepare_compressed_load(model, staged=True)
-            model._ct_staged_payload_keys = frozenset(self.compressor._staged_payload_keys)
-            return
+        if self.compressor.transform_config is not None and self.compressor.transform_config.online_bindings:
+            from compressed_tensors.transform import TransformBase, restore_online_transforms
 
+            restore_online_transforms(model, self.compressor.transform_config)
+            # These ties are added after HF builds its architecture tie mapping.
+            for path, module in model.named_modules():
+                if isinstance(module, TransformBase):
+                    for parameter, source in getattr(module, "_tied_weights_keys", {}).items():
+                        model.all_tied_weights_keys[f"{path}.{parameter}"] = source
         if has_fp and not self.use_fp8_kernel:
             self.compressor.prepare_fp_load(model, dequantize=self.quantization_config.dequantize)
-            model._ct_staged_payload_keys = frozenset(self.compressor._staged_payload_keys)
+            model._ct_fp_payload_keys = frozenset(self.compressor._fp_payload_keys)
 
         if self.quantization_config.dequantize:
             # The model stays dense: the `dequantize` load operation runs on every checkpoint weight
@@ -154,7 +134,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 }
                 self.compressor.quantization_config = config.model_copy(update={"config_groups": int_groups})
             try:
-                self.compressor.prepare_compressed_load(model, staged=False)
+                self.compressor.prepare_compressed_load(model)
             finally:
                 self.compressor.quantization_config = config
 
@@ -182,20 +162,6 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             # Packed tensors need the compressed module layout before checkpoint load.
             if self.quantization_config.is_quantization_compressed:
                 self.compressor.compress_model(model=model)
-
-        if (
-            not self.quantization_config.is_quantization_compressed
-            and self.compressor.transform_config is not None
-            and self.compressor.transform_config.online_bindings
-        ):
-            from compressed_tensors.transform import TransformBase, restore_online_transforms
-
-            restore_online_transforms(model, self.compressor.transform_config)
-            # These ties are added after HF builds its architecture tie mapping.
-            for path, module in model.named_modules():
-                if isinstance(module, TransformBase):
-                    for parameter, source in getattr(module, "_tied_weights_keys", {}).items():
-                        model.all_tied_weights_keys[f"{path}.{parameter}"] = source
 
     @property
     def is_trainable(self):

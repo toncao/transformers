@@ -1884,32 +1884,27 @@ def convert_and_load_state_dict_in_model(
 
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
-    staged_payload_keys = getattr(model, "_ct_staged_payload_keys", ())
-    excluded_payloads = {}
+    fp_payload_keys = getattr(model, "_ct_fp_payload_keys", ())
+    fp_dense_payloads = {}
     payload_aliases = {}
     payload_sources = {}
-    if hasattr(model, "_ct_staged_payload_keys"):
-        payload_aliases = hf_quantizer.compressor._staged_payload_aliases
+    if hasattr(model, "_ct_fp_payload_keys"):
+        payload_aliases = hf_quantizer.compressor._fp_payload_aliases
         for alias, canonical in payload_aliases.items():
             if canonical not in state_dict and alias in state_dict:
                 payload_sources.setdefault(canonical, alias)
         fp_dense_payloads = hf_quantizer.compressor._fp_dense_payload_keys
-        for key, (_, _, fields, _) in hf_quantizer.compressor._staged_dense.items():
-            if key in fp_dense_payloads:
-                continue
-            excluded_payloads[key] = tuple(key + field.removeprefix("weight") for field in fields)
-        excluded_payloads.update(fp_dense_payloads)
-    excluded_payload_keys = {field for fields in excluded_payloads.values() for field in fields}
-    if disk_offload_index is not None and (staged_payload_keys or excluded_payloads):
+    fp_dense_payload_keys = {field for fields in fp_dense_payloads.values() for field in fields}
+    if disk_offload_index is not None and (fp_payload_keys or fp_dense_payloads):
         # The Accelerate index was built with stock renaming, so a payload entry
         # may have been indexed under an unrelated model parameter's name.
         for target, entry in list(disk_offload_index.items()):
             source = entry.get("weight_name")
-            if target in excluded_payloads or (
-                (target in staged_payload_keys or source in staged_payload_keys) and target != source
+            if target in fp_dense_payloads or (
+                (target in fp_payload_keys or source in fp_payload_keys) and target != source
             ):
                 del disk_offload_index[target]
-    for key, fields in excluded_payloads.items():
+    for key, fields in fp_dense_payloads.items():
         mapping = WeightRenaming(key, key)
         for field in fields:
             source = payload_sources.get(field, field)
@@ -1919,13 +1914,13 @@ def convert_and_load_state_dict_in_model(
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
         canonical = payload_aliases.get(original_key, original_key)
-        if canonical in excluded_payload_keys or (
+        if canonical in fp_dense_payload_keys or (
             canonical != original_key and payload_sources.get(canonical) != original_key
         ):
             continue
         # 1. Rename the key according to all renaming and weight conversion patterns.
-        staged_payload = original_key in staged_payload_keys
-        if staged_payload:
+        fp_payload = original_key in fp_payload_keys
+        if fp_payload:
             renamed_key, source_pattern = canonical, None
         else:
             renamed_key, source_pattern = rename_source_key(
@@ -1969,7 +1964,7 @@ def convert_and_load_state_dict_in_model(
                 _dtype = empty_param.dtype
             if hf_quantizer and hf_quantizer.pre_quantized:
                 _dtype = hf_quantizer.get_new_dtype(mapping, tensor, _dtype)
-            if staged_payload:
+            if fp_payload:
                 _dtype = None
 
             # A converter collects its checkpoint tensors into lists (e.g. one tensor per expert); the position in
@@ -2017,18 +2012,18 @@ def convert_and_load_state_dict_in_model(
     try:
         for first_param_name, mapping in tqdm(param_name_to_load.items(), desc="Loading weights"):
             try:
-                if first_param_name in excluded_payloads:
+                if first_param_name in fp_dense_payloads:
                     if torch.device(get_device(device_map, first_param_name, valid_torch_device=True)).type == "meta":
                         # CT's non-source ranks only need the final BF16 layout.
-                        realized_value = {first_param_name: meta_model_state_dict[first_param_name]}
+                        decoded = meta_model_state_dict[first_param_name]
                     else:
                         tensors = mapping.materialize_tensors()
-                        realized_value = {
-                            first_param_name: hf_quantizer.compressor.decode_excluded_staged_weight(
-                                first_param_name, [tensors[field][0] for field in excluded_payloads[first_param_name]]
-                            )
-                        }
+                        decoded = hf_quantizer.compressor.decode_fp_weight(
+                            first_param_name, [tensors[field][0] for field in fp_dense_payloads[first_param_name]]
+                        )
                         del tensors
+                    realized_value = {first_param_name: decoded}
+                    del decoded
                 else:
                     realized_value = mapping.convert(
                         first_param_name,
@@ -2040,10 +2035,10 @@ def convert_and_load_state_dict_in_model(
                 for target_name, param in realized_value.items():
                     param = param[0] if isinstance(param, list) else param
                     param_device = get_device(device_map, target_name)
-                    # Excluded staged weights and very large conversions materialize on CPU. Move them to
+                    # FP weight decodes and very large conversions materialize on CPU. Move them to
                     # the mapped device unless they are destined for disk.
                     if param_device != "disk" and (
-                        first_param_name in excluded_payloads or getattr(mapping, "force_cpu", False)
+                        first_param_name in fp_dense_payloads or getattr(mapping, "force_cpu", False)
                     ):
                         param = param.to(param_device)
                     # Offloading support
@@ -2072,10 +2067,10 @@ def convert_and_load_state_dict_in_model(
             # `cancel_futures=True` in case the program was interrupted, to avoid wasting time on exit
             thread_pool.shutdown(wait=False, cancel_futures=True)
 
-    if staged_payload_keys:
+    if fp_payload_keys:
         # Model-specific initializers can dereference logical expert banks that CT replaced
         # with serialized fields. A fully loaded owner has nothing left to initialize.
-        payload_owners = {key.rpartition(".")[0] for key in staged_payload_keys - excluded_payload_keys}
+        payload_owners = {key.rpartition(".")[0] for key in fp_payload_keys - fp_dense_payload_keys}
         missing_owners = {key.rpartition(".")[0] for key in loading_info.missing_keys}
         for owner_name in payload_owners - missing_owners:
             model.get_submodule(owner_name)._is_hf_initialized = True

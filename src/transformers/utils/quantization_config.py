@@ -1117,10 +1117,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             back to the model dtype (e.g. BF16) at load time, which is what fine-tuning or saving the model in its
             original dtype needs. When `False`, the weights are left in their compressed form and
             compressed-tensors decompresses them on the first forward pass.
-        source_mode (`str`, *optional*): Set to `"staged"` to retain serialized INT payloads for CT leases.
-        staged_targets (`list[str]`, *optional*): CT targets to keep staged. Defaults to all source-quantized leaves.
-        staged_ignore (`list[str]`, *optional*): CT targets to exclude from staging. Excluded INT leaves are
-            decoded to BF16 at load time.
         use_optimized_inference (`bool`, *optional*, defaults to `False`): when `True`, the layers whose scheme we
             have kernels for keep their quantized weights and run through those kernels (currently W8A8 FP8, on
             CUDA SM89+, XPU, or MPS with torch >= 2.15). Inference only, and opt-in: without it the model goes
@@ -1139,9 +1135,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         run_compressed: bool | None = None,
         dequantize: bool = False,
         use_optimized_inference: bool = False,
-        source_mode: str | None = None,
-        staged_targets: list[str] | None = None,
-        staged_ignore: list[str] | None = None,
         transform_config: dict[str, Any] | None = None,
         **kwargs,
     ):
@@ -1164,9 +1157,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             dequantize = dequantize or not run_compressed
         self.dequantize = dequantize
         self.use_optimized_inference = use_optimized_inference
-        self.source_mode = source_mode
-        self.staged_targets = staged_targets
-        self.staged_ignore = staged_ignore
         self.sparsity_config = kwargs.get("sparsity_config")
 
         # parse from dict to load nested QuantizationScheme objects
@@ -1187,10 +1177,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         self.quant_method = QuantizationMethod.COMPRESSED_TENSORS
 
     def post_init(self):
-        if self.source_mode == "staged":
-            if self.dequantize:
-                raise ValueError("Staged compressed-tensors sources require dequantize=False")
-            self.use_optimized_inference = False
         if self.use_optimized_inference:
             # Whether the optimized path is reachable at all is decided here; whether the hardware
             # can run its kernels is left to `HfQuantizer.validate_environment`.
@@ -1275,9 +1261,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         return {
             "dequantize": self.dequantize,
             "use_optimized_inference": self.use_optimized_inference,
-            "source_mode": self.source_mode,
-            "staged_targets": self.staged_targets,
-            "staged_ignore": self.staged_ignore,
         }
 
     @property

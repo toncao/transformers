@@ -1,11 +1,7 @@
-from contextlib import nullcontext
-
 import pytest
 import torch
 from compressed_tensors.compressors import BaseCompressor, ModelCompressor
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
-from compressed_tensors.offload import load_offloaded_model
-from compressed_tensors.offload.source import lease
 from compressed_tensors.quantization import QuantizationArgs, QuantizationConfig, QuantizationScheme
 from safetensors.torch import save_file
 
@@ -20,11 +16,7 @@ BANK = "gate_up_proj"
 
 
 LOAD_CASES = [
-    *[
-        (fmt, mode)
-        for fmt in ("nvfp4-pack-quantized", "mxfp8-quantized")
-        for mode in ("eager", "compressed", "staged", "excluded")
-    ],
+    *[(fmt, mode) for fmt in ("nvfp4-pack-quantized", "mxfp8-quantized") for mode in ("eager", "compressed")],
     *[(fmt, "eager") for fmt in ("mxfp4-pack-quantized", "tensor", "channel", "block")],
 ]
 CONVERT_CASES = [
@@ -149,13 +141,10 @@ def test_load_named_fp_bank(tmp_path, fp_bank, mode):
 
     config = CompressedTensorsConfig(
         dequantize=mode == "eager",
-        source_mode="staged" if mode in ("staged", "excluded") else None,
-        staged_ignore=[f"{OWNER}.{BANK}"] if mode == "excluded" else None,
     )
-    with load_offloaded_model(Qwen3MoeForCausalLM) if mode == "staged" else nullcontext():
-        loaded = Qwen3MoeForCausalLM.from_pretrained(tmp_path, dtype=torch.bfloat16, quantization_config=config)
+    loaded = Qwen3MoeForCausalLM.from_pretrained(tmp_path, dtype=torch.bfloat16, quantization_config=config)
     loaded_owner = loaded.get_submodule(OWNER)
-    if mode in ("compressed", "staged"):
+    if mode == "compressed":
         for key, value in payload.items():
             actual = loaded_owner._parameters[key]
             assert actual.dtype == value.dtype
@@ -163,7 +152,7 @@ def test_load_named_fp_bank(tmp_path, fp_bank, mode):
     x = torch.arange(64, dtype=torch.bfloat16).reshape(2, 32) / 64
     indices = torch.tensor([[0, 1], [1, 0]])
     scores = torch.tensor([[0.25, 0.75], [0.375, 0.625]], dtype=torch.bfloat16)
-    with torch.no_grad(), lease([loaded_owner]) if mode == "staged" else nullcontext():
+    with torch.no_grad():
         if mode != "compressed":
             assert torch.equal(loaded_owner.gate_up_proj.view(torch.int16), expected.view(torch.int16))
         assert torch.equal(loaded_owner(x, indices, scores), owner(x, indices, scores))

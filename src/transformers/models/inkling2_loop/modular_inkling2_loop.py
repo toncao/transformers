@@ -212,7 +212,9 @@ class Inkling2LoopMessageAttentionResidual(GradientCheckpointingLayer, Inkling2B
         query_states = self.query[loop_layer_idx].float()
         query_states = query_states.expand(*stacked_states.shape[:-2], -1, -1)
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            "eager" if self.config._attn_implementation == inkling_flex.INKLING_FLEX else self.config._attn_implementation,
+            "eager"
+            if self.config._attn_implementation == inkling_flex.INKLING_FLEX
+            else self.config._attn_implementation,
             eager_attention_forward,
         )
         attn_output, _ = attention_interface(
@@ -474,7 +476,6 @@ class Inkling2LoopTextModel(Inkling2TextModel):
         use_flex = self.config._attn_implementation == inkling_flex.INKLING_FLEX
         if use_flex and (use_cache or cache is not None):
             raise ValueError("Inkling FlexAttention does not support KV caching")
-        supplied_position_ids = position_ids is not None
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
@@ -491,18 +492,12 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 "cache": cache,
                 "position_ids": position_ids,
             }
-            if use_flex and (attention_mask is not None or not supplied_position_ids):
-                causal_mask_mapping = {
-                    "full_attention": attention_mask,
-                    "sliding_attention": attention_mask,
-                    "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
-                }
-            else:
-                causal_mask_mapping = {
-                    "full_attention": create_causal_mask(**mask_kwargs),
-                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-                    "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
-                }
+            # Right padding cannot affect real queries under causal attention.
+            causal_mask_mapping = {
+                "full_attention": None if use_flex else create_causal_mask(**mask_kwargs),
+                "sliding_attention": None if use_flex else create_sliding_window_causal_mask(**mask_kwargs),
+                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            }
         relative_distance_mapping = {
             "full_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
             "sliding_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),

@@ -3,7 +3,6 @@
 import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-from ...masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 
@@ -39,23 +38,6 @@ class SlidingMask:
         return (kv_idx == 0) | ((distance >= 0) & (distance < self.window))
 
 
-class MaskedInklingScore(InklingScore):
-    def __init__(self, table, sink, mask):
-        super().__init__(table, sink)
-        self.mask = mask
-
-    def __call__(self, score, b, h, q_idx, kv_idx):
-        real_key = (kv_idx - 1).clamp_min(0)
-        if self.mask.ndim == 2:
-            allowed = self.mask[b, real_key] != 0
-        elif self.mask.dtype == torch.bool:
-            allowed = self.mask[b, 0, q_idx, real_key]
-        else:
-            allowed = self.mask[b, 0, q_idx, real_key] == 0
-        score = super().__call__(score, b, h, q_idx, kv_idx)
-        return torch.where((kv_idx == 0) | allowed, score, -float("inf"))
-
-
 compiled_flex = torch.compile(flex_attention, dynamic=True)
 block_masks = {}
 
@@ -85,18 +67,13 @@ def inkling_flex_attention(
     if dropout:
         raise ValueError("Inkling FlexAttention requires zero attention dropout")
     sink = sinks.squeeze(-1)
-    score = (
-        InklingScore(position_bias, sink)
-        if attention_mask is None
-        else MaskedInklingScore(position_bias, sink, attention_mask)
-    )
     batch, kv_heads, length, head_dim = k.shape
     zeros = k.new_zeros(batch, kv_heads, 1, head_dim)
     output = compiled_flex(
         q,
         torch.cat([zeros, k], dim=2),
         torch.cat([zeros, v], dim=2),
-        score_mod=score,
+        score_mod=InklingScore(position_bias, sink),
         block_mask=block_mask(length, sliding_window, q.device),
         scale=scaling,
         enable_gqa=True,
@@ -106,4 +83,3 @@ def inkling_flex_attention(
 
 
 ALL_ATTENTION_FUNCTIONS.register(INKLING_FLEX, inkling_flex_attention)
-ALL_MASK_ATTENTION_FUNCTIONS.register(INKLING_FLEX, eager_mask)

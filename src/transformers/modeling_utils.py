@@ -2541,6 +2541,8 @@ class PreTrainedModel(
         return expanded_tied_weights
 
     def _is_ct_staged_tie(self, target, source):
+        if not hasattr(self, "_ct_source_quantized"):
+            return False
         target_owner, _, target_name = target.rpartition(".")
         source_owner, _, source_name = source.rpartition(".")
         target_alias = getattr(self.get_submodule(target_owner), "_ct_source_aliases", {}).get(target_name)
@@ -2567,7 +2569,7 @@ class PreTrainedModel(
 
         tied_keys = list(tied_keys.items())
         for i, (target_param_name, source_param_name) in enumerate(tied_keys):
-            if hasattr(self, "_ct_source_quantized") and self._is_ct_staged_tie(target_param_name, source_param_name):
+            if self._is_ct_staged_tie(target_param_name, source_param_name):
                 continue
             # This is `from_pretrained` -> let's check symmetrically in case the source key is not present
             if missing_keys is not None:
@@ -5055,7 +5057,7 @@ class PreTrainedModel(
         This is very important as most embeddings are tied, and they are huge params (vocabularies are often 256k), so
         running inits on them is very costly."""
         for tied_param, source in getattr(self, "all_tied_weights_keys", {}).items():
-            if hasattr(self, "_ct_source_quantized") and self._is_ct_staged_tie(tied_param, source):
+            if self._is_ct_staged_tie(tied_param, source):
                 continue
             param = self.get_parameter(tied_param)
             setattr(param, "_is_hf_initialized", True)

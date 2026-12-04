@@ -2015,15 +2015,15 @@ def convert_and_load_state_dict_in_model(
                 if first_param_name in fp_dense_payloads:
                     if torch.device(get_device(device_map, first_param_name, valid_torch_device=True)).type == "meta":
                         # CT's non-source ranks only need the final BF16 layout.
-                        decoded = meta_model_state_dict[first_param_name]
+                        realized_value = {first_param_name: meta_model_state_dict[first_param_name]}
                     else:
                         tensors = mapping.materialize_tensors()
-                        decoded = hf_quantizer.compressor.decode_fp_weight(
-                            first_param_name, [tensors[field][0] for field in fp_dense_payloads[first_param_name]]
-                        )
+                        realized_value = {
+                            first_param_name: hf_quantizer.compressor.decode_fp_weight(
+                                first_param_name, [tensors[field][0] for field in fp_dense_payloads[first_param_name]]
+                            )
+                        }
                         del tensors
-                    realized_value = {first_param_name: decoded}
-                    del decoded
                 else:
                     realized_value = mapping.convert(
                         first_param_name,

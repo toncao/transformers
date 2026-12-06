@@ -1157,7 +1157,6 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             dequantize = dequantize or not run_compressed
         self.dequantize = dequantize
         self.use_optimized_inference = use_optimized_inference
-        self.sparsity_config = kwargs.get("sparsity_config")
 
         # parse from dict to load nested QuantizationScheme objects
         if config_groups or kv_cache_scheme:
@@ -1258,10 +1257,7 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         return serializable_config_dict
 
     def get_loading_attributes(self):
-        return {
-            "dequantize": self.dequantize,
-            "use_optimized_inference": self.use_optimized_inference,
-        }
+        return {"dequantize": self.dequantize, "use_optimized_inference": self.use_optimized_inference}
 
     @property
     def has_fp8_modules(self):

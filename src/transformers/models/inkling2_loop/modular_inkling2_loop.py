@@ -212,7 +212,9 @@ class Inkling2LoopMessageAttentionResidual(GradientCheckpointingLayer, Inkling2B
         query_states = self.query[loop_layer_idx].float()
         query_states = query_states.expand(*stacked_states.shape[:-2], -1, -1)
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            inkling_flex.residual_attention_implementation(self.config._attn_implementation),
+            "eager"
+            if self.config._attn_implementation == inkling_flex.INKLING_FLEX
+            else self.config._attn_implementation,
             eager_attention_forward,
         )
         attn_output, _ = attention_interface(
@@ -497,8 +499,8 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
         relative_distance_mapping = {
-            "full_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
-            "sliding_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),
         }
 
         loop_start = self.config.loop_layer_index_start

@@ -21,9 +21,7 @@ def test_dense_checkpoint_restores_online_hadamard(tmp_path):
     )
     model = LlamaForCausalLM(config).eval()
     owner = "model.layers.0.self_attn.q_proj"
-    scheme = TransformScheme(
-        type="hadamard", apply=[TransformArgs(targets=[owner], location="input")]
-    )
+    scheme = TransformScheme(type="hadamard", apply=[TransformArgs(targets=[owner], location="input")])
     apply_transform_config(model, TransformConfig(config_groups={"quip": scheme}))
     model.save_pretrained(tmp_path)
     ModelCompressor.from_pretrained_model(model).update_config(tmp_path)

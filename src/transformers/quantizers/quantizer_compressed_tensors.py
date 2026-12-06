@@ -94,21 +94,6 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
         from ..modeling_utils import str_to_torch_dtype
 
-        config = self.compressor.quantization_config
-        has_fp = config is not None and any(
-            group.weights is not None and group.weights.type == "float" and (group.format or config.format) != "dense"
-            for group in config.config_groups.values()
-        )
-        if has_fp:
-            fields = {}
-            dtypes = {**str_to_torch_dtype, "F8_E8M0": getattr(torch, "float8_e8m0fnu", None)}
-            for filename in kwargs.get("checkpoint_files") or ():
-                if filename.endswith(".safetensors"):
-                    with safe_open(filename, framework="pt", device="cpu") as checkpoint:
-                        for key in checkpoint.keys():
-                            tensor = checkpoint.get_slice(key)
-                            fields[key] = (tuple(tensor.get_shape()), dtypes[tensor.get_dtype()])
-            self.compressor._fp_checkpoint_fields = fields
         if self.compressor.transform_config is not None and self.compressor.transform_config.online_bindings:
             from compressed_tensors.transform import TransformBase, restore_online_transforms
 
@@ -118,28 +103,38 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 if isinstance(module, TransformBase):
                     for parameter, source in getattr(module, "_tied_weights_keys", {}).items():
                         model.all_tied_weights_keys[f"{path}.{parameter}"] = source
+        config = self.compressor.quantization_config
+        has_fp = config is not None and any(
+            group.weights is not None and group.weights.type == "float" and (group.format or config.format) != "dense"
+            for group in config.config_groups.values()
+        )
         if has_fp and not self.use_fp8_kernel:
-            self.compressor.prepare_fp_load(model, dequantize=self.quantization_config.dequantize)
+            # CT registers the serialized FP fields with their checkpoint shapes and dtypes
+            fields = {}
+            dtypes = {**str_to_torch_dtype, "F8_E8M0": getattr(torch, "float8_e8m0fnu", None)}
+            for filename in kwargs.get("checkpoint_files") or ():
+                if filename.endswith(".safetensors"):
+                    with safe_open(filename, framework="pt", device="cpu") as checkpoint:
+                        for key in checkpoint.keys():
+                            tensor = checkpoint.get_slice(key)
+                            fields[key] = (tuple(tensor.get_shape()), dtypes[tensor.get_dtype()])
+            self.compressor.prepare_fp_load(model, fields, dequantize=self.quantization_config.dequantize)
             model._ct_fp_payload_keys = frozenset(self.compressor._fp_payload_keys)
 
         if self.quantization_config.dequantize:
             # The model stays dense: the `dequantize` load operation runs on every checkpoint weight
             return
-        if not self.use_fp8_kernel:
-            if has_fp:
-                int_groups = {
-                    name: group
-                    for name, group in config.config_groups.items()
-                    if group.weights is None or group.weights.type != "float"
-                }
-                self.compressor.quantization_config = config.model_copy(update={"config_groups": int_groups})
-            self.compressor.prepare_compressed_load(model)
-            self.compressor.quantization_config = config
+        from compressed_tensors.quantization import apply_quantization_config
 
-        else:
-            from compressed_tensors.quantization import apply_quantization_config
-
-            ct_config = deepcopy(self.compressor.quantization_config)
+        ct_config = deepcopy(self.compressor.quantization_config)
+        if has_fp and not self.use_fp8_kernel:
+            # The serialized FP weights were prepared above
+            ct_config.config_groups = {
+                name: group
+                for name, group in ct_config.config_groups.items()
+                if group.weights is None or group.weights.type != "float" or (group.format or config.format) == "dense"
+            }
+        if self.use_fp8_kernel:
             from ..integrations.compressed_tensors import replace_with_compressed_tensors_fp8_linear
 
             # Quantization may only target a subset of the layers: each config group scopes
@@ -156,10 +151,11 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 modules_to_not_convert=self.modules_to_not_convert,
             )
 
-            apply_quantization_config(model, ct_config, initialize_compressed_layout=True)
-            # Packed tensors need the compressed module layout before checkpoint load.
-            if self.quantization_config.is_quantization_compressed:
-                self.compressor.compress_model(model=model)
+        apply_quantization_config(model, ct_config, initialize_compressed_layout=True)
+        # Packed formats (e.g. int4 `weight_packed`) need the compressed module layout to
+        # receive the checkpoint tensors.
+        if self.quantization_config.is_quantization_compressed:
+            self.compressor.compress_model(model=model)
 
     @property
     def is_trainable(self):

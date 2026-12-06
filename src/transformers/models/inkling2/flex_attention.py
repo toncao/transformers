@@ -1,7 +1,5 @@
 """FlexAttention for Inkling’s relative-position table and per-query attention sink."""
 
-from functools import cache
-
 import torch
 
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -26,30 +24,19 @@ class InklingScore:
         return torch.where(kv_idx == 0, self.sink[b, h, q_idx], score + bias)
 
 
-def causal_mask(b, h, q_idx, kv_idx):
-    return (kv_idx == 0) | (kv_idx <= q_idx + 1)
+class InklingMask:
+    """mask_mod: the sink key 0 plus the causal real keys, within `window` if given."""
 
-
-class SlidingMask:
-    def __init__(self, window):
+    def __init__(self, window: int | None):
         self.window = window
 
     def __call__(self, b, h, q_idx, kv_idx):
         distance = q_idx - kv_idx + 1
-        return (kv_idx == 0) | ((distance >= 0) & (distance < self.window))
+        visible = distance >= 0 if self.window is None else (distance >= 0) & (distance < self.window)
+        return (kv_idx == 0) | visible
 
 
-def residual_attention_implementation(implementation):
-    return "eager" if implementation == INKLING_FLEX else implementation
-
-
-@cache
-def compiled_flex():
-    from torch.nn.attention.flex_attention import flex_attention
-
-    return torch.compile(flex_attention, dynamic=True, fullgraph=True)
-
-
+compiled_flex = None
 block_masks = {}
 
 
@@ -59,8 +46,7 @@ def block_mask(length: int, window: int | None, device: torch.device):
 
     key = (length, window, device)
     if key not in block_masks:
-        mask_mod = causal_mask if window is None else SlidingMask(window)
-        block_masks[key] = create_block_mask(mask_mod, None, None, length, length + 1, device=device)
+        block_masks[key] = create_block_mask(InklingMask(window), None, None, length, length + 1, device=device)
     return block_masks[key]
 
 
@@ -77,12 +63,17 @@ def inkling_flex_attention(
     sinks=None,
     **kwargs,
 ):
+    global compiled_flex
     if dropout:
         raise ValueError("Inkling FlexAttention requires zero attention dropout")
+    if compiled_flex is None:
+        from torch.nn.attention.flex_attention import flex_attention
+
+        compiled_flex = torch.compile(flex_attention, dynamic=True, fullgraph=True)
     sink = sinks.squeeze(-1)
     batch, kv_heads, length, head_dim = k.shape
     zeros = k.new_zeros(batch, kv_heads, 1, head_dim)
-    output = compiled_flex()(
+    output = compiled_flex(
         q,
         torch.cat([zeros, k], dim=2),
         torch.cat([zeros, v], dim=2),

@@ -102,43 +102,9 @@ class CompressedTensorsDequantize(ConversionOps):
                 state_dict = compressor.decompress(state_dict, scheme)
             return {full_layer_name: state_dict["weight"].to(dtype)}
 
-        # Model converters keep qualified names for native weights without CT companions.
-        if all(key.endswith(".weight") for key in input_dict):
-            return input_dict
-
         quantization_scheme = self.scheme or get_experts_scheme(ct_quantization_config)
-
-        weights_args = quantization_scheme.weights
         format = quantization_scheme.format or ct_quantization_config.format
         compressor = BaseCompressor.get_value_from_registry(format)
-        if weights_args.type == "float" and weights_args.num_bits == 8:
-            # FP8 experts are plain (fp8 weight, scale) pairs — nothing is packed. Decompress each per-expert
-            # weight like a dense module (per-channel or per-group scales, e.g. MXFP8's ue8m0 per 32) so the
-            # downstream merge sees dense tensors.
-            processed_out = {}
-            for key, value in input_dict.items():
-                if "weight_scale" in key:
-                    continue
-                scale_key = key.replace(".weight", ".weight_scale")
-                if scale_key not in input_dict:
-                    # Weights that ship no scale (e.g. norms) pass through untouched.
-                    processed_out[key] = value
-                    continue
-                quantized = value if isinstance(value, list) else [value]
-                scales = input_dict[scale_key]
-                scales = scales if isinstance(scales, list) else [scales]
-                output = None
-                for i, (quant, scale) in enumerate(zip(quantized, scales)):
-                    dense = compressor.decompress({"weight": quant, "weight_scale": scale}, quantization_scheme)
-                    dense = dense["weight"].to(dtype)
-                    if output is None:
-                        # Pre-allocate the stacked buffer (see the packed path below).
-                        output = torch.empty((len(quantized), *dense.shape), dtype=dense.dtype, device=dense.device)
-                    output[i].copy_(dense)
-                    del dense
-                if output is not None:
-                    processed_out[key] = output
-            return processed_out
 
         # `pack_factor` low-bit weights are packed per int32 along the packed dim.
         # Used only as a fallback for `weight_shape` (see below): rebuilding the
@@ -146,53 +112,53 @@ class CompressedTensorsDequantize(ConversionOps):
         # `num_bits` divides 32; for 3/5/6/7-bit dense packing it under-counts.
         pack_factor = 32 // quantization_scheme.weights.num_bits
 
-        # Per-expert compressed projections of size (input-dim; output-dim)
+        # Per-expert compressed projections of size (input-dim; output-dim): packed codes, or plain FP8 weights
         processed_out = {}
         for key, value in input_dict.items():
-            if "weight_packed" not in key:
+            field = "weight_packed" if key.endswith(".weight_packed") else "weight"
+            if not key.endswith("." + field):
                 continue
-            quantized = value
-            scales = input_dict[key.replace("weight_packed", "weight_scale")]
-            shapes = input_dict.get(key.replace("weight_packed", "weight_shape"))
-            globals_ = input_dict.get(key.replace("weight_packed", "weight_global_scale"))
-            zero_points = input_dict.get(key.replace("weight_packed", "weight_zero_point"))
-            group_indices = input_dict.get(key.replace("weight_packed", "weight_g_idx"))
+            companions = {
+                name: input_dict[key.replace("." + field, "." + name)]
+                for name in (
+                    "weight_scale",
+                    "weight_shape",
+                    "weight_global_scale",
+                    "weight_zero_point",
+                    "weight_g_idx",
+                )
+                if key.replace("." + field, "." + name) in input_dict
+            }
+            if "weight_scale" not in companions:
+                # Weights that ship no scale (e.g. norms or native weights) pass through untouched.
+                processed_out[key] = value
+                continue
+            quantized = value if isinstance(value, list) else [value]
+            companions = {name: c if isinstance(c, list) else [c] for name, c in companions.items()}
 
             # Pre-allocate the stacked output buffer to reduce cuda mem fragmentation
             # Without pre-allocation the loop accumulates N tensors per expert and next
             # `MergeModulelist` stacks the full list for MoE kernels compatibility, i.e. x2 memory
             output = None
-            for i, (quant, scale) in enumerate(zip(quantized, scales)):
-                # Prefer the checkpoint's stored per-expert `weight_shape`
-                # (out-dim, in-dim); it is exact for any bit width. Fall back to
-                # rebuilding from the packed tensor only when it is missing/empty,
-                # e.g. left empty on most ranks under TP/EP sharding.
-                fields = {"weight_packed": quant, "weight_scale": scale}
-                if weights_args.type == "float":
-                    if globals_ is not None:
-                        fields["weight_global_scale"] = globals_[i].reshape(1)
-                else:
-                    stored_shape = None if shapes is None else shapes[i]
-                    fields["weight_shape"] = (
-                        stored_shape
-                        if stored_shape is not None and stored_shape.numel()
-                        else torch.tensor([quant.shape[0], quant.shape[1] * pack_factor])
-                    )
-                    if zero_points is not None:
-                        fields["weight_zero_point"] = zero_points[i]
-                    if group_indices is not None:
-                        fields["weight_g_idx"] = group_indices[i]
-                dense = compressor.decompress(fields, quantization_scheme)["weight"]
+            for i, quant in enumerate(quantized):
+                fields = {field: quant, **{name: c[i] for name, c in companions.items()}}
+                if "weight_global_scale" in fields:
+                    fields["weight_global_scale"] = fields["weight_global_scale"].reshape(1)
+                if field == "weight_packed" and quantization_scheme.weights.type != "float":
+                    # Prefer the checkpoint's stored per-expert `weight_shape` (out-dim, in-dim); it is exact for
+                    # any bit width. Fall back to rebuilding from the packed tensor only when it is missing/empty,
+                    # e.g. left empty on most ranks under TP/EP sharding.
+                    if fields.get("weight_shape") is None or not fields["weight_shape"].numel():
+                        fields["weight_shape"] = torch.tensor([quant.shape[0], quant.shape[1] * pack_factor])
+                dense = compressor.decompress(fields, quantization_scheme)["weight"].to(dtype)
                 if output is None:
                     output = torch.empty((len(quantized), *dense.shape), dtype=dense.dtype, device=dense.device)
                 output[i].copy_(dense)
                 del dense
 
-            del quantized, scales
-            if output is not None:
-                # Return a single pre-stacked tensor instead of a list. `MergeModulelist`
-                # passes it through without an extra `torch.stack` copy -> no x2 memory overhead
-                processed_out[key] = output
+            # Return a single pre-stacked tensor instead of a list. `MergeModulelist`
+            # passes it through without an extra `torch.stack` copy -> no x2 memory overhead
+            processed_out[key] = output
 
         return processed_out
 

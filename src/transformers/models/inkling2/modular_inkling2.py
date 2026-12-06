@@ -892,7 +892,9 @@ class Inkling2BlockAttentionResidual(nn.Module):
         query_states = self.query.float().view(-1, hidden_size).expand(*stacked_states.shape[:-2], -1, -1)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            inkling_flex.residual_attention_implementation(self.config._attn_implementation),
+            "eager"
+            if self.config._attn_implementation == inkling_flex.INKLING_FLEX
+            else self.config._attn_implementation,
             eager_attention_forward,
         )
 
@@ -1241,8 +1243,8 @@ class Inkling2TextModel(InklingTextModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
         relative_distance_mapping = {
-            "full_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": None if use_flex else get_relative_distance(inputs_embeds, cache, is_sliding=True),
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
         }
 
         hidden_states = inputs_embeds

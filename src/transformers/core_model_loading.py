@@ -1882,18 +1882,16 @@ def convert_and_load_state_dict_in_model(
 
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
-    fp_payload_keys = getattr(model, "_ct_fp_payload_keys", ())
-    fp_dense_payloads = {}
-    payload_aliases = {}
+    # compressed-tensors FP weights load their serialized fields under exact keys
+    fp_payload_keys = getattr(model, "_ct_fp_payload_keys", frozenset())
+    payload_aliases = hf_quantizer.compressor._fp_payload_aliases if fp_payload_keys else {}
+    fp_dense_payloads = hf_quantizer.compressor._fp_dense_payload_keys if fp_payload_keys else {}
     payload_sources = {}
-    if hasattr(model, "_ct_fp_payload_keys"):
-        payload_aliases = hf_quantizer.compressor._fp_payload_aliases
-        for alias, canonical in payload_aliases.items():
-            if canonical not in state_dict and alias in state_dict:
-                payload_sources.setdefault(canonical, alias)
-        fp_dense_payloads = hf_quantizer.compressor._fp_dense_payload_keys
+    for alias, canonical in payload_aliases.items():
+        if canonical not in state_dict and alias in state_dict:
+            payload_sources.setdefault(canonical, alias)
     fp_dense_payload_keys = {field for fields in fp_dense_payloads.values() for field in fields}
-    if disk_offload_index is not None and (fp_payload_keys or fp_dense_payloads):
+    if disk_offload_index is not None and fp_payload_keys:
         # The Accelerate index was built with stock renaming, so a payload entry
         # may have been indexed under an unrelated model parameter's name.
         for target, entry in list(disk_offload_index.items()):

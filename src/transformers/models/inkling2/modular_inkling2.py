@@ -687,6 +687,10 @@ class Inkling2SlidingAttention(InklingAttention):
             self.config._attn_implementation, eager_attention_forward
         )
 
+        # FlexAttention gathers the per-distance table itself. A decoder traced
+        # under eager attention (llm-compressor replay) still passes distances.
+        if self.config._attn_implementation == inkling_flex.INKLING_FLEX:
+            relative_distance = None
         position_bias = self.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
         sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
         attn_output, attn_weights = attention_interface(
@@ -773,6 +777,10 @@ class Inkling2FullAttention(InklingAttention):
             self.config._attn_implementation, eager_attention_forward
         )
 
+        # FlexAttention gathers the per-distance table itself. A decoder traced
+        # under eager attention (llm-compressor replay) still passes distances.
+        if self.config._attn_implementation == inkling_flex.INKLING_FLEX:
+            relative_distance = None
         position_bias = self.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
         sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
         attn_output, attn_weights = attention_interface(

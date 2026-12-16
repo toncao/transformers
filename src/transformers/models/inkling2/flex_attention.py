@@ -2,6 +2,7 @@
 
 import torch
 
+from ...integrations.sdpa_attention import sdpa_attention_forward
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 
@@ -64,6 +65,9 @@ def inkling_flex_attention(
     **kwargs,
 ):
     global compiled_flex
+    if sinks is None:
+        # The block and message residuals attend over block states without a sink or relative bias
+        return sdpa_attention_forward(module, q, k, v, attention_mask, dropout=dropout, scaling=scaling)
     if dropout:
         raise ValueError("Inkling FlexAttention requires zero attention dropout")
     if compiled_flex is None:

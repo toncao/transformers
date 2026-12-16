@@ -118,8 +118,9 @@ class CompressedTensorsDequantize(ConversionOps):
             field = "weight_packed" if key.endswith(".weight_packed") else "weight"
             if not key.endswith("." + field):
                 continue
+            stem = key.removesuffix(field)
             companions = {
-                name: input_dict[key.replace("." + field, "." + name)]
+                name: input_dict[stem + name]
                 for name in (
                     "weight_scale",
                     "weight_shape",
@@ -127,7 +128,7 @@ class CompressedTensorsDequantize(ConversionOps):
                     "weight_zero_point",
                     "weight_g_idx",
                 )
-                if key.replace("." + field, "." + name) in input_dict
+                if stem + name in input_dict
             }
             if "weight_scale" not in companions:
                 # Weights that ship no scale (e.g. norms or native weights) pass through untouched.

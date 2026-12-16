@@ -707,16 +707,23 @@ class Qwen4MoeTextTopKRouter(nn.Module):
         self.num_experts = config.num_experts
         self.norm_topk_prob = config.norm_topk_prob
         self.hidden_dim = config.hidden_size
+        # Opt-in (`router_fp32: true` in the config): logits computed and kept in FP32 from the BF16 weight and
+        # input. The stock BF16 GEMM output makes many rank-k/k+1 decisions exact ties. Matches vLLM's opt-in.
+        self.router_fp32 = getattr(config, "router_fp32", False)
         self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
 
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
+        if self.router_fp32:
+            with torch.autocast(device_type=hidden_states.device.type, enabled=False):  # bf16 autocast would undo it
+                router_logits = F.linear(hidden_states.float(), self.weight.float())
+        else:
+            router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
         router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
         router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
         if self.norm_topk_prob:
             router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
-        router_top_value = router_top_value.to(router_logits.dtype)
+        router_top_value = router_top_value.to(hidden_states.dtype)
         router_scores = router_top_value
         return router_logits, router_scores, router_indices
 

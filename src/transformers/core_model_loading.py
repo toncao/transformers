@@ -1885,9 +1885,10 @@ def convert_and_load_state_dict_in_model(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     # compressed-tensors FP weights load their serialized fields under exact keys
-    fp_payload_keys = getattr(model, "_ct_fp_payload_keys", frozenset())
-    payload_aliases = hf_quantizer.compressor._fp_payload_aliases if fp_payload_keys else {}
-    fp_dense_payloads = hf_quantizer.compressor._fp_dense_payload_keys if fp_payload_keys else {}
+    compressor = getattr(hf_quantizer, "compressor", None)
+    fp_payload_keys = getattr(compressor, "_fp_payload_keys", set())
+    payload_aliases = getattr(compressor, "_fp_payload_aliases", {})
+    fp_dense_payloads = getattr(compressor, "_fp_dense_payload_keys", {})
     payload_sources = {}
     for alias, canonical in payload_aliases.items():
         if canonical not in state_dict and alias in state_dict:
@@ -2017,7 +2018,7 @@ def convert_and_load_state_dict_in_model(
                     else:
                         tensors = mapping.materialize_tensors()
                         realized_value = {
-                            first_param_name: hf_quantizer.compressor.decode_fp_weight(
+                            first_param_name: compressor.decode_fp_weight(
                                 first_param_name, [tensors[field][0] for field in fp_dense_payloads[first_param_name]]
                             )
                         }

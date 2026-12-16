@@ -104,11 +104,16 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                     for parameter, source in getattr(module, "_tied_weights_keys", {}).items():
                         model.all_tied_weights_keys[f"{path}.{parameter}"] = source
         config = self.compressor.quantization_config
-        has_fp = config is not None and any(
-            group.weights is not None and group.weights.type == "float" and (group.format or config.format) != "dense"
-            for group in config.config_groups.values()
-        )
-        if has_fp and not self.use_fp8_kernel:
+        fp_groups = set()
+        if config is not None and not self.use_fp8_kernel:
+            fp_groups = {
+                name
+                for name, group in config.config_groups.items()
+                if group.weights is not None
+                and group.weights.type == "float"
+                and (group.format or config.format) != "dense"
+            }
+        if fp_groups:
             # CT registers the serialized FP fields with their checkpoint shapes and dtypes
             fields = {}
             dtypes = {**str_to_torch_dtype, "F8_E8M0": getattr(torch, "float8_e8m0fnu", None)}
@@ -119,7 +124,6 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                             tensor = checkpoint.get_slice(key)
                             fields[key] = (tuple(tensor.get_shape()), dtypes[tensor.get_dtype()])
             self.compressor.prepare_fp_load(model, fields, dequantize=self.quantization_config.dequantize)
-            model._ct_fp_payload_keys = frozenset(self.compressor._fp_payload_keys)
 
         if self.quantization_config.dequantize:
             # The model stays dense: the `dequantize` load operation runs on every checkpoint weight
@@ -127,12 +131,10 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         from compressed_tensors.quantization import apply_quantization_config
 
         ct_config = deepcopy(self.compressor.quantization_config)
-        if has_fp and not self.use_fp8_kernel:
+        if fp_groups:
             # The serialized FP weights were prepared above
             ct_config.config_groups = {
-                name: group
-                for name, group in ct_config.config_groups.items()
-                if group.weights is None or group.weights.type != "float" or (group.format or config.format) == "dense"
+                name: group for name, group in ct_config.config_groups.items() if name not in fp_groups
             }
         if self.use_fp8_kernel:
             from ..integrations.compressed_tensors import replace_with_compressed_tensors_fp8_linear

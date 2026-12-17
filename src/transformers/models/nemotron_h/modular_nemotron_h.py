@@ -204,6 +204,7 @@ class NemotronHTopkRouter(DeepseekV3TopkRouter):
     pass
 
 
+@no_inherit_decorator
 class NemotronHAttention(JambaAttention):
     pass
 

@@ -489,9 +489,10 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 "sliding_attention": None if use_flex else create_sliding_window_causal_mask(**mask_kwargs),
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
+        # Without a cache, each non-flex attention builds its own distances (see `get_relative_distance`).
         relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+            layer_type: None if cache is None else get_relative_distance(inputs_embeds, cache, is_sliding)
+            for layer_type, is_sliding in (("full_attention", False), ("sliding_attention", True))
         }
 
         loop_start = self.config.loop_layer_index_start

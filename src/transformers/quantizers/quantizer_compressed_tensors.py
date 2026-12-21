@@ -94,9 +94,10 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
         from ..modeling_utils import str_to_torch_dtype
 
-        if self.compressor.transform_config is not None and self.compressor.transform_config.online_bindings:
+        if self.compressor.transform_config is not None and self.compressor.transform_config.config_groups:
             from compressed_tensors.transform import TransformBase, restore_online_transforms
 
+            # The `config_groups` rules select the online transforms; weight transforms are already fused
             restore_online_transforms(model, self.compressor.transform_config)
             # These ties are added after HF builds its architecture tie mapping.
             for path, module in model.named_modules():

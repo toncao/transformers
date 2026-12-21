@@ -615,6 +615,31 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
+@use_kernel_forward_from_hub("inkling2_relative_distance")
+def get_relative_distance(
+    inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool, **kwargs: Unpack[TransformersKwargs]
+) -> torch.Tensor:
+    """
+    Distance from each query position to each key position, of shape `(query_length, key_length)`, for the full or
+    sliding attention layers. The sizes and offsets come from the same cache layer as for the attention masks.
+    """
+    q_length = inputs_embeds.shape[1]
+    if cache is None:
+        kv_length, kv_offset, q_offset = q_length, 0, 0
+    else:
+        if not is_sliding:
+            layer_idx = find_first_full_attention_index(cache)
+        elif True in cache.is_sliding:
+            layer_idx = cache.is_sliding.index(True)
+        else:
+            layer_idx = 0
+        kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
+        q_offset = cache.get_query_offset(layer_idx)
+    q_positions = torch.arange(q_length, device=inputs_embeds.device) + q_offset
+    kv_positions = torch.arange(kv_length, device=inputs_embeds.device) + kv_offset
+    return q_positions[:, None] - kv_positions[None, :]
+
+
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
@@ -682,7 +707,7 @@ class Inkling2SlidingAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        relative_distance: torch.Tensor,
+        relative_distance: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         key_hidden_states: torch.Tensor | None = None,
@@ -691,8 +716,9 @@ class Inkling2SlidingAttention(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
-        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
-            Distance from each query position to each key position, see `get_relative_distance`.
+        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`, *optional*):
+            Distance from each query position to each key position, see `get_relative_distance`. Built here when
+            not given, which requires no cache.
         key_hidden_states (`torch.Tensor`, *optional*):
             Input of the key projection, `hidden_states` by default.
         value_hidden_states (`torch.Tensor`, *optional*):
@@ -721,10 +747,12 @@ class Inkling2SlidingAttention(nn.Module):
             self.config._attn_implementation, eager_attention_forward
         )
 
-        # FlexAttention gathers the per-distance table itself. A decoder traced
-        # under eager attention (llm-compressor replay) still passes distances.
+        # FlexAttention gathers the per-distance table itself. Without a cache the decoder passes no distances
+        # (no (query_length, key_length) table between layers, e.g. in llm-compressor's replay cache).
         if self.config._attn_implementation == inkling_flex.INKLING_FLEX:
             relative_distance = None
+        elif relative_distance is None:
+            relative_distance = get_relative_distance(hidden_states, None, is_sliding=False)
         position_bias = self.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
         sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
         attn_output, attn_weights = attention_interface(
@@ -781,15 +809,16 @@ class Inkling2FullAttention(nn.Module):
         key_hidden_states: torch.Tensor,
         value_hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        relative_distance: torch.Tensor,
+        relative_distance: torch.Tensor | None = None,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         cache_offset: int = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
-        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
-            Distance from each query position to each key position, see `get_relative_distance`.
+        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`, *optional*):
+            Distance from each query position to each key position, see `get_relative_distance`. Built here when
+            not given, which requires no cache.
         key_hidden_states (`torch.Tensor`):
             Input of the key projection and of the key convolution weights.
         value_hidden_states (`torch.Tensor`):
@@ -816,10 +845,12 @@ class Inkling2FullAttention(nn.Module):
             self.config._attn_implementation, eager_attention_forward
         )
 
-        # FlexAttention gathers the per-distance table itself. A decoder traced
-        # under eager attention (llm-compressor replay) still passes distances.
+        # FlexAttention gathers the per-distance table itself. Without a cache the decoder passes no distances
+        # (no (query_length, key_length) table between layers, e.g. in llm-compressor's replay cache).
         if self.config._attn_implementation == inkling_flex.INKLING_FLEX:
             relative_distance = None
+        elif relative_distance is None:
+            relative_distance = get_relative_distance(hidden_states, None, is_sliding=False)
         position_bias = self.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
         sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
         attn_output, attn_weights = attention_interface(
@@ -1431,31 +1462,6 @@ class Inkling2NormedEmbedding(nn.Embedding):
         return self.embed_norm(super().forward(input_ids))
 
 
-@use_kernel_forward_from_hub("inkling2_relative_distance")
-def get_relative_distance(
-    inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool, **kwargs: Unpack[TransformersKwargs]
-) -> torch.Tensor:
-    """
-    Distance from each query position to each key position, of shape `(query_length, key_length)`, for the full or
-    sliding attention layers. The sizes and offsets come from the same cache layer as for the attention masks.
-    """
-    q_length = inputs_embeds.shape[1]
-    if cache is None:
-        kv_length, kv_offset, q_offset = q_length, 0, 0
-    else:
-        if not is_sliding:
-            layer_idx = find_first_full_attention_index(cache)
-        elif True in cache.is_sliding:
-            layer_idx = cache.is_sliding.index(True)
-        else:
-            layer_idx = 0
-        kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
-        q_offset = cache.get_query_offset(layer_idx)
-    q_positions = torch.arange(q_length, device=inputs_embeds.device) + q_offset
-    kv_positions = torch.arange(kv_length, device=inputs_embeds.device) + kv_offset
-    return q_positions[:, None] - kv_positions[None, :]
-
-
 @auto_docstring
 @use_kernelized_func(get_relative_distance)
 class Inkling2TextModel(Inkling2PreTrainedModel):
@@ -1529,9 +1535,10 @@ class Inkling2TextModel(Inkling2PreTrainedModel):
                 "sliding_attention": None if use_flex else create_sliding_window_causal_mask(**mask_kwargs),
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
+        # Without a cache, each non-flex attention builds its own distances (see `get_relative_distance`).
         relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),
+            layer_type: None if cache is None else get_relative_distance(inputs_embeds, cache, is_sliding, **kwargs)
+            for layer_type, is_sliding in (("full_attention", False), ("sliding_attention", True))
         }
 
         hidden_states = inputs_embeds

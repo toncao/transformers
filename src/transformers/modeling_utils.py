@@ -23,7 +23,7 @@ import sys
 import warnings
 from abc import abstractmethod
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial, wraps
@@ -188,6 +188,7 @@ class LoadStateDictConfig:
     weights_only: bool = True
     weight_mapping: list[WeightConverter | WeightRenaming] | None = None
     disable_mmap: bool | None = None
+    unloaded_keys: Callable[["PreTrainedModel", dict[str, str]], Iterable[str]] | None = None
 
     @property
     def is_quantized(self) -> bool:
@@ -4178,6 +4179,12 @@ class PreTrainedModel(
             key_mapping (`dict[str, str], *optional*):
                 A potential mapping of the weight names if using a model on the Hub which is compatible to a Transformers
                 architecture, but was not converted accordingly.
+            unloaded_keys (`Callable[[PreTrainedModel, dict[str, str]], Iterable[str]]`, *optional*):
+                Leaves checkpoint tensors to the caller, e.g. to keep them in another format. It is called once, before
+                any weight loads, with the instantiated model (on the meta device, after quantizers replaced their
+                modules) and `{checkpoint key: safetensors file}` for every key of the checkpoint. The checkpoint keys
+                it returns are neither loaded nor reported as unexpected; the caller removes or provides the parameters
+                they would have loaded. Only for safetensors checkpoints.
             kwargs (remaining dictionary of keyword arguments, *optional*):
                 Can be used to update the configuration object (after it being loaded) and initiate the model (e.g.,
                 `output_attentions=True`). Behaves differently depending on whether a `config` is provided or
@@ -4243,6 +4250,7 @@ class PreTrainedModel(
         kernel_config = kwargs.pop("kernel_config", None)
         kernels_mode = kwargs.pop("kernels_mode", None)
         key_mapping = kwargs.pop("key_mapping", None)
+        unloaded_keys = kwargs.pop("unloaded_keys", None)
 
         # Not used anymore -- remove them from the kwargs
         for name in ["mirror", "_fast_init", "low_cpu_mem_usage", "from_tf", "from_flax", "offload_state_dict"]:
@@ -4498,6 +4506,7 @@ class PreTrainedModel(
             use_safetensors=use_safetensors,
             download_kwargs=download_kwargs,
             disable_mmap=disable_mmap,
+            unloaded_keys=unloaded_keys,
         )
         if distributed_checkpoint_dir is not None:
             loading_info = model._load_and_finalize_distributed_pretrained_model(
@@ -4655,6 +4664,16 @@ class PreTrainedModel(
                     )
             else:
                 raise ValueError("Neither a state dict nor checkpoint files were found.")
+
+            if load_config.unloaded_keys is not None:
+                if state_dict is not None or not checkpoint_files[0].endswith(".safetensors"):
+                    raise ValueError("`unloaded_keys` needs a safetensors checkpoint")
+                key_files = {}
+                for file in checkpoint_files:
+                    with safe_open(file, framework="pt") as handle:
+                        key_files.update(dict.fromkeys(handle.keys(), file))
+                for key in load_config.unloaded_keys(model, key_files):
+                    merged_state_dict.pop(key)
 
             loading_info, disk_offload_index = convert_and_load_state_dict_in_model(
                 model=model,

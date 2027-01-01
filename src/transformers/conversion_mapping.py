@@ -34,6 +34,7 @@ from .core_model_loading import (
     PrefixChange,
     Split,
     Transpose,
+    TransposeStoredExperts,
     WeightConverter,
     WeightRenaming,
     WeightTransform,
@@ -1610,6 +1611,14 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^vision_encoder\.", "vision_tower."),
             WeightRenaming(r"^audio_encoder\.", "audio_tower."),
             WeightRenaming(r"^audio_adapter\.", "audio_tower.audio_adapter."),
+        ],
+        "gpt_oss": [
+            # The model holds its experts as `[experts, out, in]`; BF16 checkpoints store them transposed
+            WeightConverter(
+                source_patterns=["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
+                target_patterns=["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
+                operations=[TransposeStoredExperts()],
+            ),
         ],
         "qwen3_vl_moe": [
             WeightConverter(

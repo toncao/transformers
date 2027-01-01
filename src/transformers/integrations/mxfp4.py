@@ -62,14 +62,17 @@ class Mxfp4Quantize(ConversionOps):
         full_layer_name: str | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        _, value = tuple(input_dict.items())[0]
-        value = value[0] if isinstance(value, list) else value
+        # One call may get several weights of a module, e.g. gpt-oss's gate_up_proj and down_proj
+        for full_layer_name, value in input_dict.items():
+            self.quantize(value[0] if isinstance(value, list) else value, model, missing_keys, full_layer_name)
+        return {}
 
+    def quantize(self, value, model, missing_keys, full_layer_name):
         module, _ = get_module_from_name(model, full_layer_name)
 
         with torch.device(value.device):
             if isinstance(module, Mxfp4GptOssExperts):
-                triton_weight_tensor, weight_scale = quantize_to_mxfp4(value.transpose(-1, -2), triton_kernels_hub)
+                triton_weight_tensor, weight_scale = quantize_to_mxfp4(value, triton_kernels_hub)
                 PrecisionConfig, FlexCtx, InFlexData = (
                     triton_kernels_hub.matmul_ogs.PrecisionConfig,
                     triton_kernels_hub.matmul_ogs.FlexCtx,
@@ -94,8 +97,6 @@ class Mxfp4Quantize(ConversionOps):
 
                 missing_keys.discard(f"{full_layer_name}")
                 module._is_hf_initialized = True
-
-                return {}
 
 
 class Mxfp4Dequantize(ConversionOps):
@@ -286,7 +287,7 @@ def _convert_moe_packed_tensors(
 
     out = out.reshape(*prefix_shape, G, B * 2).view(*prefix_shape, G * B * 2)
 
-    return out.transpose(1, 2).contiguous()
+    return out
 
 
 def convert_moe_packed_tensors(

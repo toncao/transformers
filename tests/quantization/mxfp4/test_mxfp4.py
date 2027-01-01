@@ -352,7 +352,8 @@ class Mxfp4IntegrationTest(unittest.TestCase):
         scales = torch.randint(100, 150, (2, 4, 8), dtype=torch.uint8)
 
         result = convert_moe_packed_tensors(blocks, scales, dtype=torch.bfloat16)
-        self.assertEqual(result.shape, (2, 8 * 16 * 2, 4))
+        # [experts, out, in], as gpt-oss holds its experts
+        self.assertEqual(result.shape, (2, 4, 8 * 16 * 2))
         self.assertEqual(result.dtype, torch.bfloat16)
 
     @require_torch
@@ -380,7 +381,7 @@ class Mxfp4IntegrationTest(unittest.TestCase):
         result = Mxfp4Dequantize(hf_quantizer=None).convert(
             {"gate_up_proj_blocks": blocks, "gate_up_proj_scales": scales}, model=model, full_layer_name=layer_name
         )
-        self.assertEqual(result[layer_name].shape, (2, 32, 64))
+        self.assertEqual(result[layer_name].shape, (2, 64, 32))
         self.assertEqual(result[layer_name].dtype, torch.float32)
 
     @require_torch

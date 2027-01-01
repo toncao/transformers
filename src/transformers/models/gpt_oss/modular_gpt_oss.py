@@ -59,16 +59,16 @@ class GptOssRMSNorm(Olmo2RMSNorm):
     pass
 
 
-@use_experts_implementation(is_concatenated=False, is_transposed=True, has_bias=True)
+@use_experts_implementation(is_concatenated=False, has_bias=True)
 class GptOssExperts(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.intermediate_size = config.intermediate_size
         self.num_experts = config.num_local_experts
         self.hidden_size = config.hidden_size
-        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_size, 2 * self.intermediate_size))
+        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_size, self.hidden_size))
         self.gate_up_proj_bias = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_size))
-        self.down_proj = nn.Parameter(torch.empty((self.num_experts, self.intermediate_size, self.hidden_size)))
+        self.down_proj = nn.Parameter(torch.empty((self.num_experts, self.hidden_size, self.intermediate_size)))
         self.down_proj_bias = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
         self.alpha = config.swiglu_alpha
         self.limit = config.swiglu_limit
@@ -99,9 +99,9 @@ class GptOssExperts(nn.Module):
                 continue
             top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
             current_state = hidden_states[token_idx]
-            gate_up = current_state @ self.gate_up_proj[expert_idx] + self.gate_up_proj_bias[expert_idx]
+            gate_up = current_state @ self.gate_up_proj[expert_idx].T + self.gate_up_proj_bias[expert_idx]
             gated_output = self._apply_gate(gate_up)
-            out = gated_output @ self.down_proj[expert_idx] + self.down_proj_bias[expert_idx]
+            out = gated_output @ self.down_proj[expert_idx].T + self.down_proj_bias[expert_idx]
             weighted_output = out * routing_weights[token_idx, top_k_pos, None]
             next_states.index_add_(0, token_idx, weighted_output.to(hidden_states.dtype))
 

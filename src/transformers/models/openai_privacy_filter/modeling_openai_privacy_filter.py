@@ -243,6 +243,7 @@ class OpenAIPrivacyFilterAttention(nn.Module):
 @use_experts_implementation(is_transposed=True, has_bias=True)
 class OpenAIPrivacyFilterExperts(nn.Module):
     def __init__(self, config):
+        # Its checkpoints store the experts transposed, `[experts, in, out]`
         super().__init__()
         self.intermediate_size = config.intermediate_size
         self.num_experts = config.num_local_experts

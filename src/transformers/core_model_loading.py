@@ -396,6 +396,45 @@ class Transpose(ConversionOps):
         return Transpose(dim0=self.dim1, dim1=self.dim0, check_dims=self.check_dims)
 
 
+class TransposeStoredExperts(ConversionOps):
+    """
+    Transposes dims 1 and 2 of expert banks which checkpoints store transposed, unless the first bank already has the
+    shape of its parameter and is not square in those dims (the model's own state dict, or a save with
+    `save_original_format=False`). The first decides for all, as the others may be square (e.g. gpt-oss `down_proj`).
+    Saving transposes back.
+    """
+
+    supports_many_to_many = True
+
+    def __init__(self, check_dims: bool = True):
+        self.check_dims = check_dims
+
+    @torch.no_grad
+    def convert(
+        self,
+        input_dict: dict[str, torch.Tensor],
+        source_patterns: list[str],
+        target_patterns: list[str],
+        model=None,
+        full_layer_name: str | None = None,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        tensors = {key: value[0] if isinstance(value, list) else value for key, value in input_dict.items()}
+        stored = True
+        if self.check_dims and source_patterns[0] in tensors:
+            first = tensors[source_patterns[0]]
+            stored = first.shape != model.get_parameter(full_layer_name).shape or first.shape[1] == first.shape[2]
+        return {
+            target: tensors[source].transpose(1, 2).contiguous() if stored else tensors[source]
+            for source, target in zip(source_patterns, target_patterns)
+            if source in tensors
+        }
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return TransposeStoredExperts(check_dims=False)
+
+
 class Conv3dToLinear(ConversionOps):
     """Conv3d weights → flattened Linear layout."""
 

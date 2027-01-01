@@ -218,6 +218,19 @@ class OpenAIPrivacyFilterAttention(GptOssAttention):
 
 @use_experts_implementation(is_transposed=True, has_bias=True)
 class OpenAIPrivacyFilterExperts(GptOssExperts):
+    def __init__(self, config):
+        # Its checkpoints store the experts transposed, `[experts, in, out]`
+        nn.Module.__init__(self)
+        self.intermediate_size = config.intermediate_size
+        self.num_experts = config.num_local_experts
+        self.hidden_size = config.hidden_size
+        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_size, 2 * self.intermediate_size))
+        self.gate_up_proj_bias = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_size))
+        self.down_proj = nn.Parameter(torch.empty((self.num_experts, self.intermediate_size, self.hidden_size)))
+        self.down_proj_bias = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
+        self.alpha = config.swiglu_alpha
+        self.limit = config.swiglu_limit
+
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         # Concatenated layout instead of interleaving
         gate, up = gate_up.chunk(2, dim=-1)

@@ -91,6 +91,24 @@ class GptOssModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = GptOssModelTester
 
+    def test_checkpoints_store_experts_transposed(self):
+        """The model holds its experts as `[experts, out, in]`, checkpoints as `[experts, in, out]`"""
+        from safetensors.torch import load_file
+
+        config = self.model_tester.get_config()
+        model = GptOssModel(config)
+        experts = model.layers[0].mlp.experts
+        self.assertEqual(experts.gate_up_proj.shape[1:], (2 * config.intermediate_size, config.hidden_size))
+        self.assertEqual(experts.down_proj.shape[1:], (config.hidden_size, config.intermediate_size))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir)
+            stored = load_file(os.path.join(tmp_dir, "model.safetensors"))
+            for name in ("gate_up_proj", "down_proj"):
+                torch.testing.assert_close(stored[f"layers.0.mlp.experts.{name}"], getattr(experts, name).mT)
+            reloaded = GptOssModel.from_pretrained(tmp_dir)
+            for name, value in model.state_dict().items():
+                torch.testing.assert_close(reloaded.state_dict()[name], value)
+
     @pytest.mark.flash_attn_test
     @require_torch_accelerator
     @require_kernels

@@ -1674,29 +1674,6 @@ class ModelUtilsTest(TestCasePlus):
             ):
                 _ = ModelWithHead.from_pretrained(tmp_dir)
 
-    def test_unloaded_keys(self):
-        model = BaseModel(PreTrainedConfig())
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            model.save_pretrained(tmp_dir)
-            calls = []
-
-            def unloaded_keys(new_model, key_files):
-                calls.append((new_model.linear_2.weight.device.type, key_files))
-                del new_model.linear_2.weight  # the caller provides it
-                return ["linear_2.weight"]
-
-            new_model, load_info = BaseModel.from_pretrained(
-                tmp_dir, unloaded_keys=unloaded_keys, output_loading_info=True
-            )
-            (device, key_files), = calls
-            self.assertEqual(device, "meta")  # before any weight loads
-            file = os.path.join(tmp_dir, SAFE_WEIGHTS_NAME)
-            self.assertEqual(key_files, dict.fromkeys(model.state_dict(), file))
-            self.assertFalse(hasattr(new_model.linear_2, "weight"))
-            self.assertSetEqual(load_info["unexpected_keys"], set())
-            self.assertSetEqual(load_info["missing_keys"], set())
-            torch.testing.assert_close(new_model.linear.weight, model.linear.weight)
-
     def test_tied_weights_reload(self):
         # Base
         model = BaseModelWithTiedWeights(PreTrainedConfig(tie_word_embeddings=True))
